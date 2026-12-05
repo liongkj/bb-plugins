@@ -1,15 +1,19 @@
 
-### Antigravity sign-in browser
+### Antigravity sign-in
 
-The Google sign-in button uses the configured Mac account browser host and a
-separate Helium onboarding profile. It does not open the operator's default
-browser and refuses to fall back when the selected host is unavailable. Select
-the Mac browser host before starting sign-in. Existing verified VPN and retained
-browser registry requirements apply. The server retains the PKCE session and
-exchanges the pasted callback; only its generated authorization URL is sent to
-the browser host. Cancelled, consumed and expired sessions cannot be opened.
-The onboarding profile is reused for subsequent sign-ins; choose the intended
-Google account explicitly. This does not import local browser credentials.
+Use **Antigravity → Add → Sign in to Antigravity** in Pooler. The generated
+Google OAuth URL opens through BB's normal external-browser action on the
+operator's current device. This flow does not use Helium, the configured Mac
+account-browser host, or the shared account-browser profile registry.
+
+Authorize the intended personal Google account. Google redirects to its hosted
+Antigravity callback page, where it displays an authorization code. Paste that
+code into the same Pooler dialog and choose **Complete**. Do not paste the
+callback URL itself. The server retains the PKCE session, validates callback
+state/origin, exchanges the code, and stores Google credentials and project
+binding server-side. The browser receives no Google tokens. Sessions expire
+after ten minutes and are consumed once. This flow does not import local
+browser credentials.
 
 ### Guard timing observations
 
