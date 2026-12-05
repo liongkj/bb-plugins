@@ -210,7 +210,6 @@
   "Account added:": "Аккаунт добавлен:",
   "Authorize your personal Antigravity subscription through Google. The login will be stored on the pool server.": "Авторизуйте личную подписку Antigravity в Google. Вход сохранится на сервере пула.",
   "After confirmation, Google shows an authorization code. Paste it into this field and choose Complete. Do not copy the address bar URL.": "После подтверждения Google покажет код авторизации. Скопируйте код в это поле и нажмите «Завершить». Адрес из строки браузера копировать не нужно.",
-  "Open Google in Helium": "Открыть Google в Helium",
   "Google authorization code": "Код авторизации Google",
   "The sign-in session lasts 10 minutes. An active personal Antigravity subscription is required; enterprise login is unsupported.": "Вход действует 10 минут. Нужна уже активированная личная подписка Antigravity; корпоративный вход не поддерживается.",
   "this account": "этого аккаунта",
@@ -406,5 +405,6 @@
   "Reserve:": "Резерв: за",
   "No allowed intervals": "Нет разрешённых интервалов",
   "Shared values inherited": "Наследуются общие значения",
-  "The address and password are stored on the server. Model requests, quota checks, and sign-in refresh use this proxy.": "Адрес и пароль сохраняются на сервере. Модельные запросы, квоты и обновление входа идут через этот прокси."
+  "The address and password are stored on the server. Model requests, quota checks, and sign-in refresh use this proxy.": "Адрес и пароль сохраняются на сервере. Модельные запросы, квоты и обновление входа идут через этот прокси.",
+  "Open Google": "Открыть Google"
 }
