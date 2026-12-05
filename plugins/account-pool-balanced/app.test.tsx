@@ -163,6 +163,7 @@ function config(overrides: Partial<AccountPoolConfig> = {}): AccountPoolConfig {
 function render(
   accounts = [account()],
   extraRpc: Record<string, () => object | null | Promise<object | null>> = {},
+  openUrl: (url: string) => boolean = () => true,
 ) {
   return renderSlot(
     app.settingsSections[0]!,
@@ -175,7 +176,7 @@ function render(
         "native.accounts": () => ({managed: false, accounts: []}),
         ...extraRpc,
       },
-      openUrl: () => true,
+      openUrl,
     },
   );
 }
@@ -622,8 +623,10 @@ describe("Account Pool settings", () => {
     ).toContain("ABCD-1234");
   });
 
-  it("offers Antigravity Google login without paid key or local credential import",async()=>{
-    const slot=render([],{'agyLogin.cancel':()=>({cancelled:true}),'agyLogin.start':()=>({sessionId:'synthetic-session',authorizeUrl:'https://accounts.google.com/o/oauth2/v2/auth',expiresAt:Date.now()+600000})});
+  it("opens Antigravity Google OAuth in the default browser without a Helium RPC",async()=>{
+    const openUrl=vi.fn(() => true);
+    const authorizeUrl='https://accounts.google.com/o/oauth2/v2/auth?state=synthetic';
+    const slot=render([],{'agyLogin.cancel':()=>({cancelled:true}),'agyLogin.start':()=>({sessionId:'synthetic-session',authorizeUrl,expiresAt:Date.now()+600000})},openUrl);
     await slot.findByRole('switch',{name:'Route threads Antigravity'});
     const buttons=await slot.findAllByRole('button',{name:'Add account'});
     fireEvent.pointerDown(buttons[4]!);
@@ -631,6 +634,9 @@ describe("Account Pool settings", () => {
     expect(await slot.findByLabelText('Google authorization code')).toBeTruthy();
     expect(slot.queryByText('Add API key…')).toBeNull();
     expect(slot.queryByText('Import from this machine')).toBeNull();
+    fireEvent.click(slot.getByRole('button',{name:'Open Google'}));
+    expect(openUrl).toHaveBeenCalledWith(authorizeUrl);
+    expect(slot.rpcCalls.some(call=>call.method==='agyLogin.openBrowser')).toBe(false);
     fireEvent.click(slot.getByRole('button',{name:'Close'}));
     await waitFor(()=>expect(slot.rpcCalls).toContainEqual({method:'agyLogin.cancel',input:{sessionId:'synthetic-session'}}));
   });

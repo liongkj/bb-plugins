@@ -2301,7 +2301,7 @@ function AccountPoolSettings() {
           {loginDone?<p>Account added: {loginDone}</p>:<>
             <p>Authorize your personal Antigravity subscription through Google. The login will be stored on the pool server.</p>
             <p>After confirmation, Google shows an authorization code. Paste it into this field and choose Complete. Do not copy the address bar URL.</p>
-            <Button variant="outline" disabled={!agyStep||pending!==null} onClick={()=>agyStep&&run("agy-browser",async()=>{await rpc.call("agyLogin.openBrowser",{sessionId:agyStep.sessionId});})}>Open Google in Helium</Button>
+            <Button variant="outline" disabled={!agyStep||pending!==null} onClick={()=>{if(agyStep)navigate.openUrl(agyStep.authorizeUrl);}}>Open Google</Button>
             <Input aria-label="Google authorization code" value={pastedCode} autoComplete="off" spellCheck={false} type="password" onChange={e=>setPastedCode(e.target.value)}/>
             <p>The sign-in session lasts 10 minutes. An active personal Antigravity subscription is required; enterprise login is unsupported.</p>
           </>}
