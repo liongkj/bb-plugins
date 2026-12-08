@@ -145,6 +145,13 @@ function managedProject(value:Record<string,unknown>):string|null {
   const id=typeof raw==='string'?raw:object(raw)?raw.id:null;
   return typeof id==='string'&&id.trim()&&id.trim().length<=512?id.trim():null;
 }
+function hasPaidPersonalTier(subscription: Record<string, unknown>): boolean {
+  const tier = subscription.paidTier;
+  return object(tier) && typeof tier.id === 'string' && tier.id.trim().length > 0 &&
+    tier.id !== 'free-tier' && tier.userDefinedCloudaicompanionProject !== true &&
+    !(object(subscription.currentTier) && subscription.currentTier.userDefinedCloudaicompanionProject === true);
+}
+
 function eligibilityFailure(value:Record<string,unknown>):string {
   const tier=Array.isArray(value.ineligibleTiers)?value.ineligibleTiers.find(t=>object(t)&&t.tierId==='free-tier'):null;
   const code=object(tier)?tier.reasonCode:null;
@@ -233,7 +240,10 @@ export class AgyOAuthLogin {
         subscription=await request(AGY_CONSUMER_ENDPOINT+'/v1internal:loadCodeAssist',load);
         personal(subscription);
       }
-      if(!managedProject(subscription)){
+      let project = managedProject(subscription);
+      const usesDefaultProject = !project && hasPaidPersonalTier(subscription);
+      if (usesDefaultProject) project = 'default-cli-project';
+      if(!project){
         // Match native ACP onboarding; never infer eligibility from a missing project.
         const eligible=(value:Record<string,unknown>)=>Array.isArray(value.allowedTiers)&&value.allowedTiers.some(t=>object(t)&&t.id==='free-tier'&&t.usesGcpTos!==true&&t.userDefinedCloudaicompanionProject!==true);
         if(!eligible(initialSubscription)&&!eligible(subscription))throw Error(eligibilityFailure(subscription));
@@ -249,14 +259,18 @@ export class AgyOAuthLogin {
         if(operation.done!==true)throw Error('Antigravity onboarding did not finish within the allowed wait');
         subscription=await request(AGY_CONSUMER_ENDPOINT+'/v1internal:loadCodeAssist',load);
         personal(subscription);
+        project = managedProject(subscription);
       }
-      const project=managedProject(subscription);
-      if(typeof project!=='string'||!project.trim()||project.length>512)throw Error('Google did not return a valid Antigravity project after onboarding');
+      if(!project)throw Error('Google did not return a valid Antigravity project after onboarding');
       const tier=object(subscription.paidTier)?subscription.paidTier:object(subscription.currentTier)?subscription.currentTier:null;
       if(tier?.usesGcpTos===true||subscription.gcpManaged===true)throw Error('This login supports personal Antigravity subscriptions; enterprise authorization is not configured');
-      if(this.options.onModels){
+      if (usesDefaultProject || this.options.onModels) {
         const catalog=await request(AGY_CONSUMER_ENDPOINT+'/v1internal:fetchAvailableModels',{method:'POST',headers,body:JSON.stringify({project})});
-        await this.options.onModels(agyModelIds(catalog));
+        const models = agyModelIds(catalog);
+        if (usesDefaultProject && models.length === 0) {
+          throw Error('Google returned no available models for the default Antigravity project');
+        }
+        await this.options.onModels?.(models);
       }
       session.controller.signal.throwIfAborted();
       return {label:identity.email,email:identity.email,subscriptionType:typeof tier?.id==='string'?tier.id:null,secret:{kind:'oauth',accessToken:token.access_token,refreshToken:token.refresh_token,expiresAt:this.now()+token.expires_in*1000,agy:{clientId:session.config.clientId,clientSecret:session.config.clientSecret,projectId:project,endpoint:AGY_CONSUMER_ENDPOINT}}};
