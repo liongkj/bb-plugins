@@ -1,8 +1,10 @@
 import {agyModelIds} from "./agy-wire.js";
 import {randomBytes,createHash} from 'node:crypto';
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
-import {homedir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
+import {constants} from 'node:fs';
+import {mkdtemp,open,readdir,rm,stat} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -21,13 +23,114 @@ const LOGIN_SCOPES=['cloud-platform','userinfo.email','userinfo.profile','cclog'
 const BOOTSTRAP_URL='https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 export const AGY_CONSUMER_ENDPOINT='https://daily-cloudcode-pa.googleapis.com';
 
-export async function readNativeAgyConfig(archive=path.join(homedir(),'.local','lib','antigravity-acp','1.4.1','agy_acp_server.par')):Promise<AgyAppConfig> {
+const NATIVE_UNAVAILABLE='Native Antigravity application configuration is unavailable on the pool server. Install the Antigravity CLI (agy) on the pool server.';
+const CLIENT_ID_PATTERN=/\d{6,20}-[a-z0-9]{32}\.apps\.googleusercontent\.com/g;
+// Go packs strings back to back, so a secret can run straight into the next constant: take exactly 28 characters.
+const CLIENT_SECRET_PATTERN=/GOCSPX-[A-Za-z0-9_-]{28}/g;
+const MAX_NATIVE_BINARY=2*1024**3;
+const MAX_CANDIDATES=8;
+const binaryConfigCache=new Map<string,AgyAppConfig>();
+
+export interface NativeAgyConfigOptions {
+  /** Legacy ACP archives live in <root>/<version>/agy_acp_server.par. */
+  archiveRoot?:string;
+  /** Installed agy CLI binaries, checked in order. */
+  binaries?:string[];
+  /** Used only to ask Google which embedded client ID and secret belong together. */
+  fetch?:typeof fetch;
+}
+
+function compareVersions(a:string,b:string):number {
+  const left=a.split('.').map(Number),right=b.split('.').map(Number);
+  for(let i=0;i<Math.max(left.length,right.length);i++){const diff=(right[i]??0)-(left[i]??0);if(diff)return diff;}
+  return 0;
+}
+async function legacyArchives(root:string):Promise<string[]> {
+  let names:string[];
+  try{names=await readdir(root);}catch{return [];}
+  return names.filter(name=>/^\d+(\.\d+)*$/.test(name)).sort(compareVersions).map(name=>path.join(root,name,'agy_acp_server.par'));
+}
+async function readArchiveConfig(archive:string):Promise<AgyAppConfig> {
+  const {stdout}=await promisify(execFile)('python3',[fileURLToPath(new URL('../scripts/agy-native-oauth-config.py',import.meta.url)),archive],{timeout:5000,maxBuffer:16384});
+  const data=JSON.parse(stdout) as AgyAppConfig;
+  if(typeof data.clientId!=='string'||!data.clientId.endsWith('.apps.googleusercontent.com')||typeof data.clientSecret!=='string'||!Array.isArray(data.scopes)||data.scopes.some(scope=>typeof scope!=='string'))throw Error('Invalid application defaults');
+  return data;
+}
+/** Collects the OAuth client IDs and secrets compiled into the native agy CLI. */
+export async function scanNativeAgyBinary(binary:string):Promise<{clientIds:string[];clientSecrets:string[]}> {
+  const handle=await open(binary,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
   try {
-    const {stdout}=await promisify(execFile)('python3',[fileURLToPath(new URL('../scripts/agy-native-oauth-config.py',import.meta.url)),archive],{timeout:5000,maxBuffer:16384});
-    const data=JSON.parse(stdout) as AgyAppConfig;
-    if(typeof data.clientId!=='string'||!data.clientId.endsWith('.apps.googleusercontent.com')||typeof data.clientSecret!=='string'||!Array.isArray(data.scopes)||data.scopes.some(scope=>typeof scope!=='string'))throw Error('Invalid application defaults');
-    return data;
-  } catch {throw Error('Native Antigravity application configuration is unavailable on the pool server.');}
+    const info=await handle.stat();
+    const uid=process.getuid?.();
+    if(!info.isFile()||info.mode&0o022||(uid!==undefined&&info.uid!==0&&info.uid!==uid)||info.size>MAX_NATIVE_BINARY)throw Error('Untrusted native binary');
+    const clientIds=new Set<string>(),clientSecrets=new Set<string>();
+    const chunk=Buffer.alloc(4*1024*1024);let carry='';let position=0;
+    while(position<info.size){
+      const {bytesRead}=await handle.read(chunk,0,chunk.length,position);
+      if(!bytesRead)break;position+=bytesRead;
+      const text=carry+chunk.toString('latin1',0,bytesRead);
+      for(const match of text.matchAll(CLIENT_ID_PATTERN))clientIds.add(match[0]);
+      for(const match of text.matchAll(CLIENT_SECRET_PATTERN))clientSecrets.add(match[0]);
+      carry=text.slice(-128);
+    }
+    return {clientIds:[...clientIds],clientSecrets:[...clientSecrets]};
+  } finally {await handle.close();}
+}
+/** Google answers invalid_grant (not invalid_client) for a dummy code only when the ID and secret match. */
+async function clientPairMatches(fetcher:typeof fetch,clientId:string,clientSecret:string):Promise<boolean> {
+  const response=await fetcher(TOKEN_URL,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},signal:AbortSignal.timeout(10000),body:new URLSearchParams({grant_type:'authorization_code',client_id:clientId,client_secret:clientSecret,code:'pool-native-config-probe',code_verifier:'a'.repeat(43),redirect_uri:AGY_MANUAL_REDIRECT})});
+  const body=await response.json().catch(()=>null) as {error?:unknown}|null;
+  return body?.error==='invalid_grant';
+}
+async function readBinaryConfig(binary:string,fetcher:typeof fetch):Promise<AgyAppConfig> {
+  const info=await stat(binary);
+  const key=`${binary}:${info.size}:${info.mtimeMs}`;
+  const cached=binaryConfigCache.get(key);if(cached)return cached;
+  const {clientIds,clientSecrets}=await scanNativeAgyBinary(binary);
+  // The binary embeds several Google clients that each have a valid secret; only the login URL agy prints names the Antigravity one.
+  const clientId=await nativeLoginClientId(binary);
+  if(!clientIds.includes(clientId)||!clientSecrets.length||clientSecrets.length>MAX_CANDIDATES)throw Error('Unexpected native binary contents');
+  for(const clientSecret of clientSecrets){
+    if(await clientPairMatches(fetcher,clientId,clientSecret)){
+      const config={clientId,clientSecret,scopes:LOGIN_SCOPES};
+      binaryConfigCache.set(key,config);return config;
+    }
+  }
+  throw Error('No matching native client');
+}
+/** Starts `agy acp --login` in a throwaway HOME, reads client_id from the Google URL it prints, then stops it. */
+export async function nativeLoginClientId(binary:string,timeoutMs=20000):Promise<string> {
+  const home=await mkdtemp(path.join(tmpdir(),'agy-login-probe-'));
+  try {
+    return await new Promise<string>((resolve,reject)=>{
+      const child=spawn(binary,['acp','--login'],{env:{PATH:process.env.PATH??'/usr/bin:/bin',HOME:home,BROWSER:'true'},stdio:['ignore','pipe','pipe']});
+      let output='';
+      const finish=(error:Error|null,id?:string)=>{clearTimeout(timer);child.kill('SIGKILL');if(error)reject(error);else resolve(id!);};
+      const timer=setTimeout(()=>finish(Error('Native login URL not printed')),timeoutMs);
+      const read=(data:Buffer)=>{
+        output=(output+data.toString('utf8')).slice(-65536);
+        const id=/[?&]client_id=([^&\s"']+)/.exec(output)?.[1];
+        if(id){const decoded=decodeURIComponent(id);if(new RegExp(`^${CLIENT_ID_PATTERN.source}$`).test(decoded))finish(null,decoded);else finish(Error('Invalid native client ID'));}
+      };
+      child.stdout.on('data',read);child.stderr.on('data',read);
+      child.once('error',error=>finish(error));
+      child.once('exit',()=>setImmediate(()=>finish(Error('Native login exited without a URL'))));
+    });
+  } finally {await rm(home,{recursive:true,force:true});}
+}
+async function pathBinary():Promise<string[]> {
+  try{const {stdout}=await promisify(execFile)('sh',['-c','command -v agy'],{timeout:5000,maxBuffer:4096});const found=stdout.trim();return found?[found]:[];}catch{return [];}
+}
+
+export async function readNativeAgyConfig(options:NativeAgyConfigOptions={}):Promise<AgyAppConfig> {
+  for(const archive of await legacyArchives(options.archiveRoot??path.join(homedir(),'.local','lib','antigravity-acp'))){
+    try{return await readArchiveConfig(archive);}catch{}
+  }
+  const binaries=options.binaries??[path.join(homedir(),'.local','bin','agy'),...await pathBinary()];
+  for(const binary of new Set(binaries)){
+    try{return await readBinaryConfig(binary,options.fetch??fetch);}catch{}
+  }
+  throw Error(NATIVE_UNAVAILABLE);
 }
 
 export async function raceAbort<T>(promise:Promise<T>,signal:AbortSignal):Promise<T> {
