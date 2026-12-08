@@ -152,6 +152,22 @@ function hasPaidPersonalTier(subscription: Record<string, unknown>): boolean {
     !(object(subscription.currentTier) && subscription.currentTier.userDefinedCloudaicompanionProject === true);
 }
 
+function eligibilitySignals(value: Record<string, unknown>) {
+  return {
+    projectFieldPresent: Object.hasOwn(value, 'cloudaicompanionProject'),
+    paidTierReported: object(value.paidTier),
+    paidPersonalTier: hasPaidPersonalTier(value),
+    currentTierReported: object(value.currentTier),
+    allowedTiersReported: Array.isArray(value.allowedTiers),
+    ineligibleTiersReported: Array.isArray(value.ineligibleTiers),
+  };
+}
+
+type EligibilityDiagnostic = {
+  bootstrap: ReturnType<typeof eligibilitySignals>;
+  consumer: ReturnType<typeof eligibilitySignals>;
+};
+
 function eligibilityFailure(value:Record<string,unknown>):string {
   const tier=Array.isArray(value.ineligibleTiers)?value.ineligibleTiers.find(t=>object(t)&&t.tierId==='free-tier'):null;
   const code=object(tier)?tier.reasonCode:null;
@@ -181,7 +197,7 @@ export class AgyOAuthLogin {
   private readonly sessions=new Map<string,Pending>();
   private starting=0;
   private disposed=false;
-  constructor(private readonly options:{fetch:typeof fetch;appConfig:()=>Promise<AgyAppConfig>;onModels?:(ids:string[])=>Promise<void>;now?:()=>number}){}
+  constructor(private readonly options:{fetch:typeof fetch;appConfig:()=>Promise<AgyAppConfig>;onModels?:(ids:string[])=>Promise<void>;onEligibilityFailure?:(diagnostic:EligibilityDiagnostic)=>void;now?:()=>number}){}
   private now(){return this.options.now?.()??Date.now();}
   async start(){
     if(this.disposed)throw Error('Authorization service stopped');
@@ -246,7 +262,13 @@ export class AgyOAuthLogin {
       if(!project){
         // Match native ACP onboarding; never infer eligibility from a missing project.
         const eligible=(value:Record<string,unknown>)=>Array.isArray(value.allowedTiers)&&value.allowedTiers.some(t=>object(t)&&t.id==='free-tier'&&t.usesGcpTos!==true&&t.userDefinedCloudaicompanionProject!==true);
-        if(!eligible(initialSubscription)&&!eligible(subscription))throw Error(eligibilityFailure(subscription));
+        if (!eligible(initialSubscription) && !eligible(subscription)) {
+          this.options.onEligibilityFailure?.({
+            bootstrap: eligibilitySignals(initialSubscription),
+            consumer: eligibilitySignals(subscription),
+          });
+          throw Error(eligibilityFailure(subscription));
+        }
         let operation=await request(AGY_CONSUMER_ENDPOINT+'/v1internal:onboardUser',{method:'POST',headers,body:JSON.stringify({tierId:'free-tier',metadata:{ideType:'ANTIGRAVITY'}})});
         for(let poll=0;operation.done!==true&&poll<30;poll++){
           if(operation.error)throw Error('Antigravity onboarding failed');

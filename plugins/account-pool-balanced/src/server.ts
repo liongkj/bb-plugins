@@ -350,7 +350,9 @@ export function createAccountPoolPlugin(
     },appConfig:async()=>{
       if(nativeSessions.managed())throw Error('Use the official Antigravity client login on its executor machine.');
       return options.agyAppConfig?options.agyAppConfig():readNativeAgyConfig({fetch:hub.outboundFetch('agy')});
-    },onModels:registerAgyModels,now});
+    },onModels:registerAgyModels,onEligibilityFailure:diagnostic=>{
+      bb.log.warn("Antigravity personal sign-in eligibility " + JSON.stringify(diagnostic));
+    },now});
     const codexLogin = new CodexDeviceLogin({
       fetch: hub.outboundFetch("codex"),
       now,
