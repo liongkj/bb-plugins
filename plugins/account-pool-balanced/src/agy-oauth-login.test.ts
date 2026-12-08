@@ -52,7 +52,7 @@ it('counts concurrent starts and refuses late config completion after disposal',
  const results=await Promise.allSettled(starts);expect(results.every(item=>item.status==='rejected')).toBe(true);
 });
 it('does not turn missing project or enterprise bootstrap into a personal subscription',async()=>{
- for(const bootstrap of [{paidTier:{id:'fixture'}},{cloudaicompanionProject:'fixture',gcpManaged:true},{cloudaicompanionProject:'fixture',paidTier:{usesGcpTos:true}}]){
+ for(const bootstrap of [{},{paidTier:{id:'fixture',userDefinedCloudaicompanionProject:true}},{paidTier:{id:'fixture',usesGcpTos:true}},{cloudaicompanionProject:'fixture',gcpManaged:true},{cloudaicompanionProject:'fixture',paidTier:{usesGcpTos:true}}]){
   const login=new AgyOAuthLogin({appConfig:async()=>config,fetch:async(input)=>{
    const url=String(input);
    if(url.endsWith('/token'))return Response.json({access_token:'synthetic',refresh_token:'synthetic',expires_in:3600});
@@ -112,6 +112,34 @@ it('recovers an existing personal project on Daily without registering again',as
  return Response.json({});
  }});
  try{const s=await login.start();const result=await login.complete(s.sessionId,'synthetic-code');expect(result.secret.agy.projectId).toBe('existing-project');expect(calls.some(u=>u.endsWith(':onboardUser'))).toBe(false);}finally{login.dispose();}
+});
+
+it.each([
+  {models:{'fixture-model':{}}, accepted:true},
+  {models:{'fixture-model':{disabled:true}}, accepted:false},
+])('requires an available model for a paid personal login without a managed project ($accepted)',async ({models,accepted})=>{
+ const calls:Request[]=[];
+ const login=new AgyOAuthLogin({appConfig:async()=>config,fetch:async(input,init)=>{
+  const request=new Request(input,init);
+  calls.push(request);
+  if(request.url.endsWith('/token'))return Response.json({access_token:'synthetic-access',refresh_token:'synthetic-refresh',expires_in:3600});
+  if(request.url.endsWith('/userinfo'))return Response.json({email:'fixture@example.com'});
+  if(request.url.endsWith(':loadCodeAssist'))return Response.json({paidTier:{id:'fixture-paid'}});
+  if(request.url.endsWith(':fetchAvailableModels'))return Response.json({models});
+  throw Error('Unexpected request');
+ }});
+ try{
+  const started=await login.start();
+  const result=login.complete(started.sessionId,'synthetic-code');
+  if(accepted){
+   await expect(result).resolves.toMatchObject({subscriptionType:'fixture-paid',secret:{agy:{projectId:'default-cli-project'}}});
+  }else{
+   await expect(result).rejects.toThrow('Google returned no available models');
+  }
+  expect(calls.some(call=>call.url.endsWith(':onboardUser'))).toBe(false);
+  const catalog=calls.find(call=>call.url.endsWith(':fetchAvailableModels'));
+  expect(await catalog?.json()).toEqual({project:'default-cli-project'});
+ }finally{login.dispose();}
 });
 
 it('uses the official remote code callback and identical redirect in token exchange',async()=>{

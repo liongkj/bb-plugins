@@ -32,12 +32,13 @@ Login never downloads the client.
 
 Login supports **personal** subscriptions. If Google returns no managed project,
 login first checks the personal consumer endpoint for an existing registration.
-If that also has no project, it follows the native personal onboarding flow only
-when Google explicitly
-lists `free-tier` as allowed: one onboarding request, at most 30 operation polls
+If that also has no project and reports a paid personal tier, the pool uses
+the native CLI's `default-cli-project` only if Google returns an available model
+for that project. Otherwise, when Google explicitly lists `free-tier` as allowed
+and no paid fallback applies, the pool follows the native personal onboarding flow: one onboarding request, at most 30 operation polls
 with a one-second interval, then a fresh project lookup at the consumer endpoint.
 Every request retains the existing network authorization and cancellation limits.
-The final Google response supplies the actual project and subscription tier;
+The final onboarding response supplies the managed project and subscription tier;
 onboarding does not imply a paid subscription. Missing eligibility, failed or
 unfinished operations, unresolved projects and enterprise/GCP-managed states
 refuse login with fixed errors, without exposing provider response bodies.
