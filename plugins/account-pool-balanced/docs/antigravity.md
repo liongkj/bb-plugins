@@ -18,9 +18,17 @@ The server validates callback origin/state, uses PKCE, and exchanges the code
 itself. Login sessions expire after ten minutes and are consumed once. Google
 access/refresh tokens and subscription project binding stay in server-side
 secret storage. No browser RPC returns them. The app configuration comes from
-the installed native Antigravity ACP 1.4.1 package, not an account profile;
-Python 3 and that vendor package must exist on the pool server. Missing or unsafe
-packages refuse login. The package is neither downloaded nor executed by login.
+the installed native Antigravity client on the pool server, not an account
+profile. Login first reads a legacy ACP package
+(`~/.local/lib/antigravity-acp/<version>/agy_acp_server.par`, newest version
+first, Python 3 required). If no package exists, it reads the `agy` CLI
+(`~/.local/bin/agy` or `agy` on PATH): it starts `agy acp --login` in a
+temporary home to read the client ID from the printed Google URL, stops it, then
+takes the matching secret from the binary. Google confirms the pair once per
+binary version through a token request with a dummy code. Install the CLI with
+`curl -fsSL https://antigravity.google/cli/install.sh | bash`. A missing or
+unsafe client (not owned by you or root, or writable by others) refuses login.
+Login never downloads the client.
 
 Login supports **personal** subscriptions. If Google returns no managed project,
 login first checks the personal consumer endpoint for an existing registration.

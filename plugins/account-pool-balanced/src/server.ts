@@ -349,7 +349,7 @@ export function createAccountPoolPlugin(
       return hub.outboundFetch('agy')(input,init);
     },appConfig:async()=>{
       if(nativeSessions.managed())throw Error('Use the official Antigravity client login on its executor machine.');
-      return (options.agyAppConfig??readNativeAgyConfig)();
+      return options.agyAppConfig?options.agyAppConfig():readNativeAgyConfig({fetch:hub.outboundFetch('agy')});
     },onModels:registerAgyModels,now});
     const codexLogin = new CodexDeviceLogin({
       fetch: hub.outboundFetch("codex"),
