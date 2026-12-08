@@ -142,6 +142,41 @@ it.each([
  }finally{login.dispose();}
 });
 
+it('reports only fixed eligibility flags from both Google endpoints when sign-in is rejected', async () => {
+  const onEligibilityFailure = vi.fn();
+  const login = new AgyOAuthLogin({
+    appConfig: async () => config,
+    onEligibilityFailure,
+    fetch: async input => {
+      const url = String(input);
+      if (url.endsWith('/token')) {
+        return Response.json({access_token:'synthetic-access',refresh_token:'synthetic-refresh',expires_in:3600});
+      }
+      if (url.endsWith('/userinfo')) return Response.json({email:'fixture@example.com'});
+      if (url.includes('daily-')) {
+        return Response.json({currentTier:{id:'private-current-tier'},ineligibleTiers:[{reasonMessage:'private-reason'}]});
+      }
+      return Response.json({paidTier:{id:'private-paid-tier'},allowedTiers:[]});
+    },
+  });
+  try {
+    const started = await login.start();
+    await expect(login.complete(started.sessionId,'synthetic-code')).rejects.toThrow('no managed Antigravity project');
+    expect(onEligibilityFailure).toHaveBeenCalledExactlyOnceWith({
+      bootstrap: {
+        projectFieldPresent:false,paidTierReported:true,paidPersonalTier:true,
+        currentTierReported:false,allowedTiersReported:true,ineligibleTiersReported:false,
+      },
+      consumer: {
+        projectFieldPresent:false,paidTierReported:false,paidPersonalTier:false,
+        currentTierReported:true,allowedTiersReported:false,ineligibleTiersReported:true,
+      },
+    });
+  } finally {
+    login.dispose();
+  }
+});
+
 it('uses the official remote code callback and identical redirect in token exchange',async()=>{
  const {login,calls}=fixture();try{const s=await login.start();const u=new URL(s.authorizeUrl);
  expect(u.searchParams.get('redirect_uri')).toBe('https://antigravity.google/oauth-callback');
