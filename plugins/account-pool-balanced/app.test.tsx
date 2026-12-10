@@ -359,7 +359,7 @@ describe("Account Pool settings", () => {
   });
   it.each(['start','complete'])('shows a Claude reauthorization %s error and offers retry',async stage=>{
     const selected=account();
-    const failure='Вы вошли в другой account';
+    const failure='Signed in to a different account';
     const slot=render([selected],{
       'login.reauthorize':()=>{if(stage==='start')throw new Error(failure);return {sessionId:'fixture-session',authorizeUrl:'https://login.example/authorize',expiresAt:Date.now()+600000};},
       'login.complete':()=>{throw new Error(failure);},
@@ -518,7 +518,7 @@ describe("Account Pool settings", () => {
     expect(slot.queryByText("FABLE")).toBeNull();
     expect(
       slot.getByText(
-        `Exhausted · automatic reset ${new Intl.DateTimeFormat("ru-RU", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
+        `Exhausted · automatic reset ${new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
       ),
     ).toBeTruthy();
     fireEvent.click(
