@@ -359,7 +359,7 @@ describe("Account Pool settings", () => {
   });
   it.each(['start','complete'])('shows a Claude reauthorization %s error and offers retry',async stage=>{
     const selected=account();
-    const failure='Вы вошли в другой account';
+    const failure='Signed in to a different account';
     const slot=render([selected],{
       'login.reauthorize':()=>{if(stage==='start')throw new Error(failure);return {sessionId:'fixture-session',authorizeUrl:'https://login.example/authorize',expiresAt:Date.now()+600000};},
       'login.complete':()=>{throw new Error(failure);},
@@ -518,7 +518,7 @@ describe("Account Pool settings", () => {
     expect(slot.queryByText("FABLE")).toBeNull();
     expect(
       slot.getByText(
-        `Exhausted · automatic reset ${new Intl.DateTimeFormat("ru-RU", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
+        `Exhausted · automatic reset ${new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
       ),
     ).toBeTruthy();
     fireEvent.click(
@@ -1027,8 +1027,8 @@ describe("Account Pool settings", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Open codex@example.com" }));
     expect(slot.getByText("Saved usage limit resets")).toBeTruthy();
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
-    expect(slot.getByText(/valid until 5 октября 2030.*23:17:35 MSK/)).toBeTruthy();
-    expect(slot.getByText(/valid until 23 октября 2030.*01:12:41 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 5 October 2030.*23:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 23 October 2030.*01:12:41 MSK/)).toBeTruthy();
   });
 
   it("shows Claude saved reset quantity, scope, deadline and usage restriction", async () => {
@@ -1043,7 +1043,7 @@ describe("Account Pool settings", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Open person@example.com" }));
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
     expect(slot.getByText("Сброс лимитов Claude · resets: 2")).toBeTruthy();
-    expect(slot.getByText(/22 апреля 2030.*12:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText(/22 April 2030.*12:17:35 MSK/)).toBeTruthy();
     expect(slot.getByText("Resets: 5 hours, weekly limit")).toBeTruthy();
     expect(slot.getByText("Available when the limit is reached")).toBeTruthy();
   });

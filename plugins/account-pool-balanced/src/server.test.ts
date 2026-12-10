@@ -8585,7 +8585,7 @@ describe("busy Codex usage collection", () => {
     const response=await fixture.host.harness.behavior.fetchHttp("POST","/v1/messages",{headers:authHeaders(fixture.key),body:"{}"});
     try {
       const before=usageCalls;
-      await expect(fixture.host.harness.behavior.callRpc("account.refreshUsage",{accountId:fixture.account.id})).rejects.toThrow("Аккаунт занят запросом");
+      await expect(fixture.host.harness.behavior.callRpc("account.refreshUsage",{accountId:fixture.account.id})).rejects.toThrow("The account is processing a request");
       expect(usageCalls).toBe(before);
     } finally {await response.body?.cancel();}
   });
