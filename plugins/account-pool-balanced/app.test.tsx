@@ -1027,8 +1027,8 @@ describe("Account Pool settings", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Open codex@example.com" }));
     expect(slot.getByText("Saved usage limit resets")).toBeTruthy();
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
-    expect(slot.getByText(/valid until 5 октября 2030.*23:17:35 MSK/)).toBeTruthy();
-    expect(slot.getByText(/valid until 23 октября 2030.*01:12:41 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 5 October 2030.*23:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 23 October 2030.*01:12:41 MSK/)).toBeTruthy();
   });
 
   it("shows Claude saved reset quantity, scope, deadline and usage restriction", async () => {
@@ -1043,7 +1043,7 @@ describe("Account Pool settings", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Open person@example.com" }));
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
     expect(slot.getByText("Сброс лимитов Claude · resets: 2")).toBeTruthy();
-    expect(slot.getByText(/22 апреля 2030.*12:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText(/22 April 2030.*12:17:35 MSK/)).toBeTruthy();
     expect(slot.getByText("Resets: 5 hours, weekly limit")).toBeTruthy();
     expect(slot.getByText("Available when the limit is reached")).toBeTruthy();
   });
