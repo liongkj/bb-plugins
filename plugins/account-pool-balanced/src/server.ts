@@ -31,7 +31,7 @@ import type {
   ImportedClaudeCredentials,
   ImportedCodexCredentials,
 } from "./credentials.js";
-import { createHub } from "./hub.js";
+import { createHub, HUB_TOKEN_HEADER } from "./hub.js";
 import { CURSOR_RPC_PATH_HEADER, isCursorRpcPath } from "./cursor-rpc.js";
 import {
   CURSOR_EXCHANGE_PATH,
@@ -458,6 +458,11 @@ export function createAccountPoolPlugin(
           name: "ANTHROPIC_AUTH_TOKEN",
           value: token,
           reason: "Account Pooler hub token for this machine",
+        },
+        {
+          name: "ANTHROPIC_CUSTOM_HEADERS",
+          value: `${HUB_TOKEN_HEADER}: ${token}`,
+          reason: "Preserve the pool token when the remote BB proxy replaces Authorization",
         },
         {
           name: "ENABLE_TOOL_SEARCH",
