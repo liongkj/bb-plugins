@@ -42,7 +42,9 @@ browser may be on a different machine from the bb server. Newly added or
 enabled accounts are available without a plugin reload. With an
 enabled account whose secret file remains readable and valid, matching Claude
 Code, Codex or Grok sessions receive the pool route and a distinct secret token for
-their machine.
+their machine. For Claude Code, the pool also sends the token as
+`x-bb-account-pool-token` via `ANTHROPIC_CUSTOM_HEADERS` because the remote BB
+proxy replaces `Authorization` with the machine's host key.
 Codex receives `CODEX_OPENAI_BASE_URL` and the secret
 `CODEX_POOL_AUTH_TOKEN`; bb applies them as in-memory app-server config.
 Codex image generation and editing use the same authenticated pool route.
