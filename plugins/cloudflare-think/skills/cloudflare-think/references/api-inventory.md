@@ -16,13 +16,13 @@ Hand-written from the shipped type declarations (`node_modules/@cloudflare/think
 | `@cloudflare/think/messengers` | Messenger contracts, `DEFAULT_MESSENGER_CONCURRENCY`, `TextStreamCallback`, Chat SDK bridge |
 | `@cloudflare/think/messengers/telegram` | `telegramMessenger` (also default), `telegramSecretTokenVerifier`, `splitTelegramMessageText`, ... |
 | `@cloudflare/think/tools/fetch` | `createFetchTools` |
-| `@cloudflare/think/tools/execute` | `createExecuteTool`, `createExecuteRuntime` (deprecated Code Mode tool) |
-| `@cloudflare/think/tools/browser` | `createBrowserTools`, `createQuickActionTools`, `browser*` helpers (deprecated) |
+| `@cloudflare/think/tools/execute` | `createExecuteTool`, `createExecuteRuntime`. Deprecated since 0.21.0: give the Workspace a codemode backend instead |
+| `@cloudflare/think/tools/browser` | `createBrowserTools`, `createQuickActionTools`, `browser*` helpers. Deprecated since agents 0.31.0: use `browserTool` from `agents/browser/ai-sdk` |
 | `@cloudflare/think/tools/extensions` | `createExtensionTools` |
-| `@cloudflare/think/tools/sandbox` | `createSandboxTools`. **Docs differ:** not in the docs' export table |
+| `@cloudflare/think/tools/sandbox` | `createSandboxTools`. A stub: it returns `{}` and registers no tools. **Docs differ:** not in the docs' export table |
 | `@cloudflare/think/extensions` | `ExtensionManager`, `HostBridgeLoopback`. `createBridgeProvider`, `ExtensionContextBridge` and `ExtensionWritableBridge` were removed in 0.25.0 |
 
-Related exports from `agents` 0.36.0 that Think code uses: `agents` (`Agent`, `callable`, `routeAgentRequest`, `routeSubAgentRequest`, `getAgentByName`, `getSubAgentByName`, `getCurrentAgent`), `agents/context` (`Context`, `ContextBlocks`, `AgentContextProvider`, `AgentSearchProvider`, types `ContextConfig`, `ContextProvider`, `WritableContextProvider`, `SearchProvider`, `ContextBlock`), `agents/agent-tools` (`agentTool`), `agents/sessions`, `agents/vite`, `agents/schedules`. `agents` also exports `agents/harness/think`.
+Related exports from `agents` 0.36.0 that Think code uses: `agents` (`Agent`, `callable`, `routeAgentRequest`, `routeSubAgentRequest`, `getAgentByName`, `getSubAgentByName`, `getCurrentAgent`; sub-agents through `this.dynamicAgents`), `agents/context` (`Context`, `ContextBlocks`, `AgentContextProvider`, `AgentSearchProvider`, types `ContextConfig`, `ContextProvider`, `WritableContextProvider`, `SearchProvider`, `ContextBlock`), `agents/agent-tools` (`agentTool`), `agents/sessions`, `agents/vite`, `agents/schedules`. `agents` also exports `agents/harness/think`.
 
 ### Peer dependencies (package.json)
 
@@ -62,10 +62,10 @@ Set as class fields on your subclass. Defaults are the runtime values in 0.25.2.
 | `hookTimeout` | `number` (ms) | `5000` | Extension hook timeout. **Docs differ:** not in the config table |
 | `fetchTools` | `false \| CreateFetchToolsOptions` (without `workspace`, `onEvent`) | `false` | |
 | `hydrationByteBudget` | `number` | `32 * 1024 * 1024` | Startup transcript window |
-| `mediaEviction` | `MediaEvictionConfig \| boolean` | `true` = `{ keepRecentMessages: 8, minPartBytes: 32768, maxRowsPerPass: 64 }` | `externalizeToWorkspace?` also exists |
+| `mediaEviction` | `MediaEvictionConfig \| boolean` | `true` = `{ keepRecentMessages: 8, minPartBytes: 32768, maxRowsPerPass: 64 }` | `externalizeToWorkspace?` is deprecated and ignored: evicted bytes always stay in the Workspace |
 | `truncationStep` | `number` | `8` | |
 | `messageConcurrency` | `"queue" \| "latest" \| "merge" \| "drop" \| { strategy: "debounce"; debounceMs? }` | `"queue"` | |
-| `chatRecovery` | `true \| { maxAttempts?, stableTimeoutMs?, terminalMessage?, noProgressTimeoutMs?, maxRecoveryWork?, maxInterruptedAttempts?, maxOomRetries?, shouldKeepRecovering?, onExhausted? }` | `true` (`maxAttempts` 10) | **Docs differ:** `maxOomRetries` is not documented |
+| `chatRecovery` | `true \| { maxAttempts?, stableTimeoutMs?, terminalMessage?, noProgressTimeoutMs?, maxRecoveryWork?, maxInterruptedAttempts?, maxOomRetries?, shouldKeepRecovering?, onExhausted? }` | `true` (`maxAttempts` 10) | `stableTimeoutMs` is deprecated and has no effect. `maxOomRetries` is deprecated (agents 0.29.0): use `maxInterruptedAttempts` |
 | `chatStreamStallTimeoutMs` | `number` | `0` (off) | |
 | `actionLedgerRetention` | `{ settledMs, pendingMs, maxSweepRows }` | `{ settledMs: 30 d, pendingMs: 90 d, maxSweepRows: 500 }` | **Docs differ:** not in the config table |
 | `actionPendingApprovalTtlMs` | `number \| false` | 30 days | Pending durable pauses older than this are dropped at start |
@@ -83,7 +83,7 @@ Set as class fields on your subclass. Defaults are the runtime values in 0.25.2.
 | `getAIBinding()` | `Ai` | `this.env.AI` | |
 | `getGateway(model)` | `GatewayOptions \| undefined` | `undefined` | Synchronous |
 | `resolveModel(model?)` | `LanguageModel` | | Resolves a string model |
-| `getSystemPrompt()` | `string` | a five-paragraph coding-assistant prompt ("You are a careful, capable assistant helping the user complete their task. ...") | **Docs differ:** the docs say `"You are a helpful assistant."`. Used only when there are no context blocks |
+| `getSystemPrompt()` | `string` | a five-paragraph coding-assistant prompt ("You are a careful, capable assistant helping the user complete their task. ...") | An override is always used and is rendered above the context blocks. The built-in default is used only when there are no context blocks and no skills. **Docs differ:** the docs say `"You are a helpful assistant."` |
 | `getTools()` | `ToolSet` | `{}` | |
 | `configureSession(session)` | `ThinkSession \| Promise<ThinkSession>` | identity | Once during `onStart` |
 | `configureContext()` | `ContextConfig[] \| Promise<...>` | `[]` | Once during `onStart`. See `memory.md` |
@@ -175,16 +175,16 @@ Deprecated (use `configureContext()` and `this.context`): `withContext`, `withCa
 
 ## Sub-agents and agent tools
 
-On `Agent` (agents 0.36.0):
+On `Agent` (agents 0.36.0). Sub-agents are managed through `this.dynamicAgents` (since agents 0.23.0). The `subAgent`, `abortSubAgent`, `deleteSubAgent`, `hasSubAgent` and `listSubAgents` methods still work but are deprecated. The generated pages `think-sub-agents.md` and `think.md` still use `subAgent`.
 
 | Method | Signature |
 | --- | --- |
-| `subAgent(cls, name)` | `Promise<DynamicAgentStub<T>>` (a facet stored in the parent) |
+| `this.dynamicAgents.get(cls, name)` | `Promise<DynamicAgentStub<T>>` (a facet stored in the parent). Replaces `subAgent` |
+| `this.dynamicAgents.abort(cls, name, reason?)` | `void`. Replaces `abortSubAgent` |
+| `this.dynamicAgents.delete(cls, name)` | `Promise<void>`. Replaces `deleteSubAgent` |
+| `this.dynamicAgents.has(cls \| className, name)` | `boolean`. Replaces `hasSubAgent` |
+| `this.dynamicAgents.list(cls \| className?)` | `Array<{ className; name; createdAt }>`. Replaces `listSubAgents` |
 | `parentAgent(cls)` | `Promise<DurableObjectStub<T>>` |
-| `abortSubAgent(cls, name, reason?)` | `void` |
-| `deleteSubAgent(cls, name)` | `Promise<void>` |
-| `hasSubAgent(className, name)` | `boolean` |
-| `listSubAgents(cls \| className?)` | `Array<{ className; name; createdAt }>` |
 | `runAgentTool(cls, { input, runId?, parentToolCallId?, displayOrder?, signal?, inputPreview?, display?, detached?, eventDelivery?: "full" \| "terminal" })` | `RunAgentToolResult` or, with `detached: true \| { onFinish?, maxBudgetMs?, noProgressBudgetMs?, notify?, onMilestones? }`, `DetachedRunAgentToolResult` |
 | `cancelAgentTool(runId, reason?)` | `Promise<void>` |
 | `hasAgentToolRun(cls \| agentType, runId)` | `boolean` |
@@ -205,12 +205,22 @@ The website docs describe 0.24.0. These differences were found against 0.25.2:
 3. The default `getSystemPrompt()` text is a long coding-assistant prompt, not `"You are a helpful assistant."`.
 4. `TurnConfig.system` is deprecated in favour of `instructions`. Many `streamText` options (`temperature`, `maxOutputTokens`, `stopWhen`, `repairToolCall`, `telemetry`, ...) are accepted but undocumented.
 5. `afterToolCall`: the docs fields `durationMs`, `success`, `output`, `error` are deprecated aliases of `toolExecutionMs` and `toolOutput`.
-6. `chatRecovery.maxOomRetries` exists but is undocumented.
+6. `chatRecovery.maxOomRetries` is undocumented and deprecated (use `maxInterruptedAttempts`). `stableTimeoutMs` is still in the docs but has no effect.
 7. Undocumented members: `storeMessages`, `storeTools`, `messageMetadata`, `extensionLoader`, `hookTimeout`, `getExtensions`, `authorizeTurn`, `authorizeAction`, `actionLedgerRetention`, `actionPendingApprovalTtlMs`, `actionLedgerPendingRetryLeaseMs`.
-8. `@cloudflare/think/tools/sandbox` is exported but not in the docs export table.
+8. `@cloudflare/think/tools/sandbox` is exported but not in the docs export table. `createSandboxTools` is a stub that returns no tools.
 9. Peer `agents` is `>=0.35.2` in package.json, not `>=0.35.1` as in the 0.25.1 changelog.
 10. There is no server `clearHistory()`. Server code uses `clearMessages()`. `clearHistory()` is the client helper from `useAgentChat`.
+11. `think-context.md` (0.24) says reminders are not stored. In 0.25.2 a changed `remind` block is sent once after that turn's user message, recorded there, and replayed in the same place on later turns, so only the new suffix misses the prompt cache. See `memory.md`.
+12. Sub-agent examples use `subAgent()`, deprecated since agents 0.23.0 in favour of `this.dynamicAgents.get()`. Other deprecated names shown in the generated pages are listed in `deprecations.md`.
 
-Other 0.25.0 breaking changes not visible in the docs: messenger reply exports (`messengerReplySnapshot`, `MESSENGER_REPLY_FIBER_NAME`, `DeliveryTag`) removed. Storage migrates in place at first start, and rolling back afterwards is not supported. An agent last started before 0.20.0 must start once on 0.20.0 to 0.24.0 first. New in 0.25.0: tool `recovery: "rerun"`.
+Other 0.25.0 breaking changes not visible in the docs: messenger reply exports (`messengerReplySnapshot`, `MESSENGER_REPLY_FIBER_NAME`, `DeliveryTag`) removed. Storage migrates in place at first start, and rolling back afterwards is not supported. An agent last started before 0.20.0 must start once on 0.20.0 to 0.24.0 first. New in 0.25.0: tool `recovery: "rerun"`, `ctx.messenger.author`, and `stepNumber` on the `beforeToolCall` context.
+
+Other 0.25.0 behaviour changes that tests and traces see:
+
+- A continued reply (after a tool approval or a client tool result) is one assistant message. Before 0.25.0 it was two. Message counts in tests and in `bb think state --messages` change.
+- A turn cut by a restart keeps its request id and ends once.
+- A model response cut with no finish signal is recovered instead of being stored half done.
+- Durable pauses older than `actionPendingApprovalTtlMs` (30 days) are dropped at start.
+- Fewer setup spans. `prepare_agent` sits beside `chat_turn`, not inside it.
 
 The package also ships Markdown docs in `node_modules/@cloudflare/think/docs/` (including `multi-chat.md`, which is not on the website). It ships no CHANGELOG. The changelog is at https://github.com/cloudflare/agents/blob/main/packages/think/CHANGELOG.md.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,8 @@ import { decodeAttributes, listTraceStores, readTurns } from './trace.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const fixtureState = join(here, 'fixtures', 'wrangler-state', 'v3');
+// Copied from a cf 1.1.0 `cf dev` run (.cloudflare/state/v3): same trace store path, schema and span names.
+const cfFixtureState = join(here, 'fixtures', 'cf-state', 'v3');
 
 function traceStore(): string {
   const stores = listTraceStores(fixtureState);
@@ -171,6 +173,78 @@ test('readTurns caps model calls and persist steps per turn, and the cross-store
     assert.equal(result.turns.at(-1)?.traceId, 't199', 'newest turns are kept');
     const full = readTurnsAcrossStores(dir, undefined, 200);
     assert.ok(Buffer.byteLength(JSON.stringify(full)) <= 8 * 1024 * 1024 - 64 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cf dev trace store: both probe sessions come back as turns with model and tool calls', () => {
+  const storeDir = join(cfFixtureState, 'observability', 'miniflare-wobs-trace-store');
+  const before = readdirSync(storeDir).sort();
+  const stores = listTraceStores(cfFixtureState);
+  assert.deepEqual(stores.map((file) => file.slice(storeDir.length + 1)), ['a590acd76969f996ec6e4b599c3c09f58c283a76f2d61392b5d3046caf557602.sqlite']);
+  const result = readTurns(stores[0]!);
+  assert.deepEqual(result.missingTables, []);
+  assert.deepEqual(result.turns.map((turn) => [turn.instanceName, turn.status, turn.model, turn.finishReason]), [
+    ['p1', 'ok', 'mock-model-id', 'stop'],
+    ['p2', 'ok', 'mock-model-id', 'stop'],
+  ]);
+  const turn = result.turns[0]!;
+  assert.deepEqual(turn.toolCalls.map((call) => call.name), ['set_context']);
+  assert.deepEqual(turn.timeline.map((entry) => entry.name), ['invoke_agent ProtoAgent', 'chat mock-model-id', 'execute_tool set_context', 'chat mock-model-id', 'persist_chat_result']);
+  assert.equal(turn.usage?.totalTokens, 30);
+  assert.equal(readTurns(stores[0]!, { instanceName: 'p2' }).totalTurns, 1);
+  assert.deepEqual(readdirSync(storeDir).sort(), before, 'no -wal/-shm is created');
+});
+
+test('host state lookup is cf-first, reports every candidate, and names shadowed legacy state', async () => {
+  const { resolveStateDir, readTurnsAcrossStores } = await import('./host.js');
+  const { formatAgentList } = await import('./format.js');
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'think-lookup-'));
+  try {
+    const project = join(dir, 'proj');
+    mkdirSync(project);
+    const empty = resolveStateDir(project, dir, undefined);
+    assert.deepEqual(empty, {
+      stateDir: null,
+      searched: join(project, '.cloudflare', 'state'),
+      stateTool: null,
+      candidates: [
+        { tool: 'cf', dir: join(project, '.cloudflare', 'state'), found: false },
+        { tool: 'wrangler', dir: join(project, '.wrangler', 'state'), found: false },
+      ],
+    });
+    const noState = formatAgentList({ path: project, agents: [], total: 0, truncated: false, ...empty }, { kind: 'cli' });
+    assert.match(noState, /^No local dev state under .*\.cloudflare\/state or .*\.wrangler\/state\.\nRun `cf dev`/);
+
+    cpSync(fixtureState, join(project, '.wrangler', 'state', 'v3'), { recursive: true });
+    const legacy = resolveStateDir(project, dir, undefined);
+    assert.equal(legacy.stateTool, 'wrangler');
+    assert.equal(legacy.stateDir, join(project, '.wrangler', 'state', 'v3'));
+
+    cpSync(cfFixtureState, join(project, '.cloudflare', 'state', 'v3'), { recursive: true });
+    writeFileSync(join(project, 'cloudflare.config.ts'), 'export default {};\n');
+    const cf = resolveStateDir(project, dir, undefined);
+    assert.equal(cf.stateTool, 'cf');
+    assert.equal(cf.stateDir, join(project, '.cloudflare', 'state', 'v3'));
+    assert.deepEqual(cf.candidates.map((entry) => [entry.tool, entry.found]), [['cf', true], ['wrangler', true]]);
+    const turns = readTurnsAcrossStores(cf.stateDir!, 'p1', 10);
+    assert.deepEqual(turns.turns.map((turn) => turn.instanceName), ['p1']);
+    const listText = formatAgentList({ path: project, agents: [], total: 0, truncated: false, ...cf, stateDir: cf.stateDir! }, { kind: 'cli' });
+    assert.match(listText, /Legacy Wrangler state also exists at .*\.wrangler\/state\/v3; to read it, pass --persist-to /);
+    assert.match(listText, /\(cf dev state, 0 total/);
+
+    const { default: hostEntry } = await import('./host.js');
+    const temp = join(dir, 'worker-temp');
+    mkdirSync(temp);
+    const context = { experimental_paths: { tempDir: temp, dataDir: temp } } as unknown as Parameters<typeof hostEntry.handlers.readAgent>[1];
+    const read = await hostEntry.handlers.readAgent({ path: project, root: dir, agent: 'p1' }, context);
+    assert.deepEqual([read.stateTool, read.snapshot.instanceName], ['cf', 'p1']);
+    assert.deepEqual(readdirSync(temp), []);
+
+    const persisted = resolveStateDir(project, dir, '.wrangler/state');
+    assert.deepEqual([persisted.stateTool, persisted.stateDir], ['persist-to', join(project, '.wrangler', 'state', 'v3')]);
+    assert.throws(() => resolveStateDir(project, project, '../elsewhere'), /outside the allowed root/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -4,7 +4,7 @@ Hand-written. Three tools, from most to least verified:
 
 | Approach | What it tests | Verified for this plugin |
 | --- | --- | --- |
-| `MockLanguageModelV4` from `ai/test` | Your agent's tools, hooks, context blocks and persistence, with a scripted model, no network | Yes: ran under `wrangler dev` with `@cloudflare/think` 0.25.2, `agents` 0.36.0, `ai` 7.1.4 |
+| `MockLanguageModelV4` from `ai/test` | Your agent's tools, hooks, context blocks and persistence, with a scripted model, no network | Yes: ran under a local dev server (`wrangler dev`, before the move to cf; `cf dev` runs the same workerd runtime) with `@cloudflare/think` 0.25.2, `agents` 0.36.0, `ai` 7.1.4 |
 | Vitest with `@cloudflare/vitest-plugin` | Worker and Durable Object behaviour in the real Workers runtime | Documented by Cloudflare (`getting-started-testing-your-agent.md`). Not run for this plugin |
 | Cloudflare fake-model server | Streaming, pauses and dropped connections against a scripted Anthropic Messages API | **Unverified.** No source or docs were available. See below |
 
@@ -83,7 +83,8 @@ Points that matter:
 - The V4 stream parts use `finishReason: { unified, raw }` and the nested `usage` shape above. Older AI SDK mocks (`MockLanguageModelV2`/`V3`) used other shapes, so examples written for them need changes.
 - Script on the prompt, not on a call counter. Think can call the model again during recovery or continuation, and a counter then gives the wrong step.
 - The prototype casts with `as never` on `getModel()` and on the stream parts to keep the example short. Try removing the casts in your project; keep them only where the types really do not line up.
-- After the turn, check the result through the agent: `this.context.getBlock("memory")`, `getMessages()`, or the SQLite tables (`cf_agents_context_blocks`, `cf_agents_session_messages`). `bb think state [path]` reads these from a local `wrangler dev` run.
+- After the turn, check the result through the agent: `this.context.getBlock("memory")`, `getMessages()`, or the SQLite tables (`cf_agents_context_blocks`, `cf_agents_session_messages`). `bb think state [path]` reads these from a local `cf dev` run (`.cloudflare/state/v3`) or a legacy `wrangler dev` run (`.wrangler/state/v3`).
+- Since Think 0.25.0 a continued reply (after a tool approval or a client tool result) is stored as one assistant message, not two. Tests that count messages, or index into `getMessages()`, written against 0.24 need new numbers. A turn cut by a restart also keeps its request id, so assert on one `chat_turn` per request id.
 - An invalid scheduled-task schedule does not fail startup. Think logs `scheduled-task-reconcile failed; continuing with degraded state`. Check `getOnStartDegradations()` in tests, or run `bb think doctor`.
 
 ## Vitest in the Workers runtime
@@ -95,7 +96,7 @@ npm install vitest@^4.1.0 @cloudflare/vitest-plugin --save-dev
 ```
 
 - Use `@cloudflare/vitest-plugin` 1.9.1 or later. Older local runtimes fail rows larger than about 2.2 MB with `SQLITE_TOOBIG`, and Agents write rows up to 8 MB.
-- `vitest.config.js`: `plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })]`, with `cloudflareTest` from `@cloudflare/vitest-plugin` and `defineConfig` from `vitest/config`.
+- `vitest.config.js`: `plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })]`, with `cloudflareTest` from `@cloudflare/vitest-plugin` and `defineConfig` from `vitest/config`. This is the Wrangler-config form from Cloudflare's page. UNVERIFIED: whether the plugin reads a `cloudflare.config.ts` project. In a cf project, check the plugin's README for cf support before adding a Wrangler config; do not create one just for tests.
 - In tests, `env` and `exports` come from `cloudflare:workers`, and `createExecutionContext` / `waitOnExecutionContext` from `cloudflare:test`. `routeAgentRequest` serves agents at `/agents/:agent/:name`.
 
 Combine both: point `getModel()` at a `MockLanguageModelV4` (for example when an env var such as `TEST_MODEL` is set) so Vitest runs real turns without a model provider. Sketch, not run:

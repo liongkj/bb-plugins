@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { BbPluginApi, PluginCliRegistration } from '@get-bb/plugin-sdk';
-import { hostContract } from './contract.js';
+import type { BbPluginApi, ExperimentalPluginMcpServer, PluginAgentConfigurationContext, PluginCliRegistration, StandardSchemaV1 } from '@get-bb/plugin-sdk';
+import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/host';
 import type { FetchLike } from './cloudflare.js';
 import hostEntry, { resolveTarget as resolveHostTarget, TargetError } from './host.js';
 import plugin, { createPlugin } from './server.js';
@@ -25,43 +25,75 @@ function makeWorkspace() {
   return { base, env: join(base, 'env'), project, outside: join(base, 'outside') };
 }
 
-type Descriptor = { default?: unknown };
+type Descriptor = { type: 'string' | 'boolean' | 'number'; default?: unknown; experimental_schema?: StandardSchemaV1 };
+const cleanups: (() => Promise<void>)[] = [];
+type McpProvider = (context: PluginAgentConfigurationContext) => readonly ExperimentalPluginMcpServer[] | null;
 
+/**
+ * Host calls go through the SDK's host-entry harness (the daemon's validation, JSON transport and
+ * paths). The SDK's createFakePluginHost would cover the rest, but it needs better-sqlite3, hono and
+ * cron-parser, which this plugin does not install; the server-side fake below stays minimal and
+ * validates settings like bb does (type, then experimental_schema).
+ */
 function makeBb(envPath: string, options: { environmentId?: string | null; fetch?: FetchLike; settings?: Record<string, unknown>; now?: number } = {}) {
   const stored: Record<string, unknown> = { ...options.settings };
   let cli: PluginCliRegistration | null = null;
+  let mcpProvider: McpProvider | null = null;
   const tools = new Map<string, Tool>();
   const hostCalls: { method: string; hostId: string }[] = [];
-  const handlers = hostEntry.handlers as unknown as Record<string, (input: unknown, ctx: unknown) => Promise<unknown>>;
-  const contract = hostContract as unknown as Record<string, { input: { parse(v: unknown): unknown }; output: { parse(v: unknown): unknown } }>;
+  const hostTemp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'think-host-'));
+  const harness = experimental_createHostEntryHarness(hostEntry, { experimental_paths: { dataDir: hostTemp, tempDir: hostTemp } });
+  cleanups.push(async () => {
+    await harness.experimental_dispose();
+    rmSync(hostTemp, { recursive: true, force: true });
+  });
+  let handle: { experimental_set(values: Record<string, unknown>): Promise<Record<string, unknown>> } | null = null;
+  const listeners: ((next: Record<string, unknown>, prev: Record<string, unknown>) => void)[] = [];
   const bb = {
     hosts: {
       experimental_client: () => ({
-        async call(method: string, input: unknown, options: { hostId: string }) {
+        async call(method: Parameters<typeof harness.experimental_call>[0], input: never, options: { hostId: string; signal?: AbortSignal }) {
           hostCalls.push({ method, hostId: options.hostId });
-          const parsed = contract[method]!.input.parse(JSON.parse(JSON.stringify(input)));
-          const output = await handlers[method]!(parsed, { signal: new AbortController().signal });
-          return contract[method]!.output.parse(JSON.parse(JSON.stringify(output)));
+          return harness.experimental_call(method, input, { signal: options.signal });
         },
       }),
     },
     cli: { register: (registration: PluginCliRegistration) => { cli = registration; } },
-    agents: { registerTool: (tool: Tool) => { tools.set(tool.name, tool); } },
+    agents: {
+      registerTool: (tool: Tool) => { tools.set(tool.name, tool); },
+      experimental_contributeMcpServers: (provider: McpProvider) => {
+        assert.equal(mcpProvider, null, 'one MCP provider per factory');
+        mcpProvider = provider;
+      },
+    },
     settings: {
       define: (descriptors: Record<string, Descriptor>) => {
-        const get = async () => Object.fromEntries(Object.entries(descriptors).map(([key, d]) => [key, stored[key] ?? d.default]));
-        return {
-          get,
+        const snapshot = () => Object.fromEntries(Object.entries(descriptors).map(([key, d]) => [key, stored[key] ?? d.default]));
+        const settingsHandle = {
+          get: async () => snapshot(),
           experimental_set: async (values: Record<string, unknown>) => {
             for (const [key, value] of Object.entries(values)) {
-              assert.ok(key in descriptors, `undefined setting ${key}`);
+              const descriptor = descriptors[key];
+              assert.ok(descriptor, `undefined setting ${key}`);
+              if (value === null) continue;
+              assert.equal(typeof value, descriptor.type, `setting ${key} must be a ${descriptor.type}`);
+              const checked = descriptor.experimental_schema?.['~standard'].validate(value);
+              assert.ok(!(checked instanceof Promise), 'experimental_schema must validate synchronously');
+              assert.equal(checked?.issues, undefined, `setting ${key} rejected by its schema`);
+            }
+            const prev = snapshot();
+            for (const [key, value] of Object.entries(values)) {
               if (value === null) delete stored[key];
               else stored[key] = value;
             }
-            return get();
+            const next = snapshot();
+            for (const listener of listeners) listener(next, prev);
+            return next;
           },
-          onChange: () => undefined,
+          onChange: (listener: (next: Record<string, unknown>, prev: Record<string, unknown>) => void) => { listeners.push(listener); },
         };
+        handle = settingsHandle;
+        return settingsHandle;
       },
     },
     sdk: {
@@ -84,8 +116,21 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
       return tool.execute(tool.parameters.parse(args), { threadId: 'thr_1', projectId: 'proj_1', signal: new AbortController().signal });
     },
     toolNames: [...tools.keys()],
+    mcpServers: (providerId = 'claude-code') => {
+      assert.ok(mcpProvider, 'MCP provider registered');
+      const context = { pluginMetadata: {}, thread: { id: 'thr_1', title: null }, provider: { id: providerId } } as unknown as PluginAgentConfigurationContext;
+      return mcpProvider(context);
+    },
+    setSettings: (values: Record<string, unknown>) => {
+      assert.ok(handle, 'settings defined');
+      return handle.experimental_set(values);
+    },
   };
 }
+
+after(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
 
 test('doctor runs on the thread environment host and reports a clean project', async () => {
   const ws = makeWorkspace();
@@ -94,7 +139,7 @@ test('doctor runs on the thread environment host and reports a clean project', a
     const result = await bb.run(['doctor'], { cwd: ws.project, threadId: 'thr_1' });
     assert.equal(result.exitCode, 0, result.stderr);
     assert.match(result.stdout ?? '', /Think doctor: .*app/);
-    assert.match(result.stdout ?? '', /0 errors, 0 warnings/);
+    assert.match(result.stdout ?? '', /\n0 errors, /);
     assert.deepEqual(bb.hostCalls, [{ method: 'doctor', hostId: 'host_env' }]);
     const asJson = await bb.run(['doctor', ws.project, '--json'], { threadId: 'thr_1' });
     assert.equal(JSON.parse(asJson.stdout ?? '').projectKind, 'think');
@@ -205,14 +250,19 @@ test('without a thread the primary host and the working directory are used', asy
     assert.equal(result.exitCode, 0, result.stderr);
     assert.deepEqual(bb.hostCalls, [{ method: 'listAgents', hostId: 'host_primary' }]);
     const empty = await bb.run(['state'], { cwd: ws.outside });
-    assert.match(empty.stdout ?? '', new RegExp(`No local wrangler state under ${ws.outside}/\\.wrangler/state\\.`));
+    assert.match(empty.stdout ?? '', new RegExp(`No local dev state under ${ws.outside}/\\.cloudflare/state or ${ws.outside}/\\.wrangler/state\\.`));
+    assert.match(empty.stdout ?? '', /Run `cf dev`/);
     assert.match(empty.stdout ?? '', /or pass --persist-to/);
     mkdirSync(join(ws.outside, 'dev-state'));
     const persisted = await bb.run(['state', '--persist-to', 'dev-state'], { cwd: ws.outside });
-    assert.match(persisted.stdout ?? '', new RegExp(`No local wrangler state under ${ws.outside}/dev-state\\.`));
-    assert.doesNotMatch(persisted.stdout ?? '', /--persist-to/);
+    assert.match(persisted.stdout ?? '', new RegExp(`No local dev state under ${ws.outside}/dev-state\\.`));
+    assert.match(persisted.stdout ?? '', /with that directory/);
     const trace = await bb.run(['trace', '--persist-to', 'dev-state'], { cwd: ws.outside });
-    assert.match(trace.stdout ?? '', new RegExp(`No local wrangler state under ${ws.outside}/dev-state\\.`));
+    assert.match(trace.stdout ?? '', new RegExp(`No local dev state under ${ws.outside}/dev-state\\.`));
+    const missingAgent = await bb.run(['state', '--agent', 'p2', '--json'], { cwd: ws.outside });
+    const envelope = JSON.parse(missingAgent.stdout ?? '').error;
+    assert.equal(envelope.code, 'no_state');
+    assert.match(envelope.hint, /^Run `cf dev` \(or `wrangler dev` in a legacy Wrangler project\).*or pass --persist-to if the dev server uses one; cf dev writes \.cloudflare\/state\/v3/);
   } finally {
     rmSync(ws.base, { recursive: true, force: true });
   }
@@ -321,9 +371,22 @@ test('connect without a token explains permissions and the dashboard URL; --mcp 
   assert.match(human.stderr ?? '', /no token given/);
   const mcp = await bb.run(['connect', '--mcp']);
   assert.equal(mcp.exitCode, 0);
-  assert.match(mcp.stdout ?? '', /bb mcp-gateway add https:\/\/mcp\.cloudflare\.com\/mcp --name 'Cloudflare API' --slug cloudflare/);
-  assert.match(mcp.stdout ?? '', /bb mcp-gateway sign-in cloudflare/);
-  assert.doesNotMatch(mcp.stdout ?? '', /observability\.mcp\.cloudflare\.com\/mcp --name/);
+  const guide = mcp.stdout ?? '';
+  const settingsAt = guide.indexOf('Settings → MCP connections');
+  const cliAt = guide.indexOf('bb mcp-gateway add https://mcp.cloudflare.com/mcp');
+  assert.ok(settingsAt > 0 && cliAt > settingsAt, 'the Settings UI comes before the terminal commands');
+  assert.match(guide, /Settings → Experiments: turn on MCP connections/);
+  assert.match(guide, /sign-in card in the thread/);
+  assert.match(guide, /bb settings experiment mcpGateway true\n {2}bb mcp-gateway add https:\/\/mcp\.cloudflare\.com\/mcp --name 'Cloudflare API' --slug cloudflare/);
+  assert.match(guide, /bb mcp-gateway sign-in cloudflare/);
+  assert.match(guide, /this plugin adds them .*while its docsMcp setting is on/);
+  assert.match(guide, /cloudflare_agents_docs {2}https:\/\/agents\.cloudflare\.com\/mcp/);
+  assert.doesNotMatch(guide, /bb mcp-gateway add https:\/\/docs\.mcp\.cloudflare\.com/, 'contributed docs servers need no gateway entry');
+  assert.doesNotMatch(guide, /observability\.mcp\.cloudflare\.com\/mcp --name/);
+  const mcpJson = JSON.parse((await bb.run(['connect', '--mcp', '--json'])).stdout ?? '');
+  assert.equal(mcpJson.settingsPath, 'Settings → MCP connections');
+  assert.deepEqual(mcpJson.contributed, ['cloudflare_agents_docs', 'cloudflare_docs']);
+  assert.equal(mcpJson.servers.length, 3);
   assert.equal(calls.length, 0);
   const both = await bb.run(['connect', '--mcp', '--token', TOKEN]);
   assert.equal(both.exitCode, 1);
@@ -477,4 +540,66 @@ test('memory reads and recall go through the connection; disconnect deletes the 
   assert.deepEqual(bb.stored, {});
   noLeak(gone.stdout);
   assert.equal(JSON.parse((await bb.run(['deployed', '--json'])).stdout ?? '').error.code, 'not_connected');
+});
+
+test('the sign-in-free docs MCP servers are contributed by url while docsMcp is on, with a stable result', async () => {
+  const bb = makeBb('/nowhere');
+  await Promise.resolve();
+  const servers = bb.mcpServers();
+  assert.deepEqual(servers, [
+    { name: 'cloudflare_agents_docs', url: 'https://agents.cloudflare.com/mcp' },
+    { name: 'cloudflare_docs', url: 'https://docs.mcp.cloudflare.com/mcp' },
+  ]);
+  assert.equal(bb.mcpServers('codex'), servers, 'same value for every resolution while nothing changed');
+  for (const server of servers ?? []) {
+    assert.match(server.name, /^[a-zA-Z0-9_-]{1,64}$/);
+    assert.ok(!('headers' in server), 'no credentials in headers');
+  }
+  assert.ok(!(servers ?? []).some((server) => 'url' in server && server.url === 'https://mcp.cloudflare.com/mcp'), 'the OAuth server stays on the MCP gateway');
+
+  await bb.setSettings({ docsMcp: false });
+  assert.equal(bb.mcpServers(), null);
+  const guide = (await bb.run(['connect', '--mcp'])).stdout ?? '';
+  assert.match(guide, /docsMcp setting is off/);
+  assert.match(guide, /bb mcp-gateway add https:\/\/docs\.mcp\.cloudflare\.com\/mcp/);
+  assert.deepEqual(JSON.parse((await bb.run(['connect', '--mcp', '--json'])).stdout ?? '').contributed, []);
+  await bb.setSettings({ docsMcp: null });
+  assert.equal(bb.mcpServers(), servers);
+});
+
+test('a stored docsMcp=false is read at load', async () => {
+  const bb = makeBb('/nowhere', { settings: { docsMcp: false } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(bb.mcpServers(), null);
+});
+
+test('remote tools are always registered and their descriptions say they refuse with not_connected', async () => {
+  const bb = makeBb('/nowhere', { fetch: mockFetch({}).fetch });
+  for (const name of ['think_remote_trace', 'think_deployed', 'think_memory_recall']) assert.ok(bb.toolNames.includes(name), name);
+  await assert.rejects(bb.tool('think_deployed', {}), /^Error: not_connected: .*bb think connect --token-stdin/);
+  const help = await bb.run(['connect', '--help']);
+  assert.match(help.stdout ?? '', /separate from cf's own login \(`cf auth login`, checked with `cf auth whoami`\)/);
+  assert.match(help.stdout ?? '', /CLOUDFLARE_API_TOKEN/);
+});
+
+test('settings are validated like bb does: the account id schema rejects a malformed id', async () => {
+  const bb = makeBb('/nowhere');
+  await assert.rejects(bb.setSettings({ accountId: 'not-an-account' }), /rejected by its schema/);
+  await assert.rejects(bb.setSettings({ docsMcp: 'yes' }), /must be a boolean/);
+  await bb.setSettings({ accountId: ACCOUNT });
+  assert.equal(bb.stored.accountId, ACCOUNT);
+});
+
+test('an empty remote trace window explains the cf observability opt-in', async () => {
+  const empty = { success: true, errors: [], messages: [], result: [], result_info: { count: 0 } };
+  const { fetch } = mockFetch({ [`GET ${accountPath}/workers/observability/agents/traces`]: [{ body: empty }] });
+  const bb = makeBb('/nowhere', { fetch, now: NOW, settings: { apiToken: TOKEN, accountId: ACCOUNT } });
+  const result = await bb.run(['trace', '--remote', '--json']);
+  assert.equal(result.exitCode, 0, result.stderr);
+  const notes: string[] = JSON.parse(result.stdout ?? '').notes;
+  const note = notes.find((n) => n.startsWith('No agent traces'));
+  assert.ok(note, notes.join('\n'));
+  assert.match(note, /cloudflare\.config\.ts: `worker\.observability: \{ traces: \{ enabled: true \} \}`, then `cf deploy`/);
+  assert.match(note, /observability\.agents\.enabled = true.*UNVERIFIED under cf/);
+  assert.match(note, /cf observability tail --worker <name>/);
 });

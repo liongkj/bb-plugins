@@ -1,6 +1,6 @@
 import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -197,8 +197,17 @@ function openDb(file: string, strategy: Exclude<OpenStrategy, 'copy'>): Database
   return new DatabaseSync(url, { readOnly: true, timeout: 250 });
 }
 
-function readCopy<T>(file: string, read: (db: DatabaseSync) => T): T {
-  const dir = mkdtempSync(join(tmpdir(), 'think-db-'));
+export type DbReadOptions = {
+  /** Parent directory for the rare temporary copy; the host passes its per-worker temp dir. */
+  tempDir?: string;
+  attempts?: number;
+};
+
+// node:sqlite cannot open a WAL database whose -shm is missing without creating one (readonly_shm=1 fails
+// with SQLITE_CANTOPEN), so that case reads a copy. The host puts it in its per-worker temp dir, which bb
+// deletes with the worker, so a killed read does not leave the user's conversation data behind.
+function readCopy<T>(file: string, read: (db: DatabaseSync) => T, tempDir: string): T {
+  const dir = mkdtempSync(join(tempDir, 'think-db-'));
   let db: DatabaseSync | null = null;
   try {
     const copy = join(dir, 'db.sqlite');
@@ -212,9 +221,9 @@ function readCopy<T>(file: string, read: (db: DatabaseSync) => T): T {
   }
 }
 
-function readOnce<T>(file: string, read: (db: DatabaseSync) => T): T {
+function readOnce<T>(file: string, read: (db: DatabaseSync) => T, tempDir: string): T {
   const strategy = strategyFor(file);
-  if (strategy === 'copy') return readCopy(file, read);
+  if (strategy === 'copy') return readCopy(file, read, tempDir);
   let db: DatabaseSync | null = null;
   try {
     db = openDb(file, strategy);
@@ -223,16 +232,18 @@ function readOnce<T>(file: string, read: (db: DatabaseSync) => T): T {
     if (strategy !== 'shared-shm' || isRetryable(error)) throw error;
     db?.close();
     db = null;
-    return readCopy(file, read);
+    return readCopy(file, read, tempDir);
   } finally {
     db?.close();
   }
 }
 
-export function withReadOnlyDb<T>(file: string, read: (db: DatabaseSync) => T, attempts = 5): T {
+export function withReadOnlyDb<T>(file: string, read: (db: DatabaseSync) => T, options: DbReadOptions = {}): T {
+  const attempts = options.attempts ?? 5;
+  const tempDir = options.tempDir ?? tmpdir();
   for (let attempt = 1; ; attempt++) {
     try {
-      return readOnce(file, read);
+      return readOnce(file, read, tempDir);
     } catch (error) {
       if (!isRetryable(error) || attempt >= attempts) throw error;
       Atomics.wait(sleeper, 0, 0, 50 * attempt);
@@ -250,10 +261,46 @@ function columnNames(db: DatabaseSync, table: string): Set<string> {
   return new Set((db.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((row) => row.name));
 }
 
-export function findStateDir(projectRoot: string, persistTo?: string): string | null {
-  const base = persistTo ? (isAbsolute(persistTo) ? persistTo : resolve(projectRoot, persistTo)) : join(projectRoot, '.wrangler', 'state');
+export type StateTool = 'cf' | 'wrangler' | 'persist-to';
+export type StateCandidate = { tool: StateTool; base: string };
+
+export const CF_CONFIG_FILE = 'cloudflare.config.ts';
+
+/** The directory of the nearest cloudflare.config.ts at or above `project`, without leaving `boundary`. */
+export function nearestCfProject(project: string, boundary: string = project): string | null {
+  for (let dir = project; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, CF_CONFIG_FILE))) return dir;
+    const parent = dirname(dir);
+    if (dir === boundary || parent === dir || !within(parent, boundary)) return null;
+  }
+}
+
+/**
+ * Where local dev state may live, in lookup order. `cf dev` (and the Vite plugin 2.0) write
+ * `.cloudflare/state/v3` next to the nearest cloudflare.config.ts; legacy Wrangler projects write
+ * `.wrangler/state/v3` in the project. `--persist-to DIR` means `DIR/v3` for both.
+ */
+export function stateCandidates(project: string, persistTo?: string, boundary: string = project): StateCandidate[] {
+  if (persistTo !== undefined) return [{ tool: 'persist-to', base: isAbsolute(persistTo) ? persistTo : resolve(project, persistTo) }];
+  const cfRoot = nearestCfProject(project, boundary) ?? project;
+  return [
+    { tool: 'cf', base: join(cfRoot, '.cloudflare', 'state') },
+    { tool: 'wrangler', base: join(project, '.wrangler', 'state') },
+  ];
+}
+
+/** The v3 state directory inside a state base (`.cloudflare/state`, `.wrangler/state` or a --persist-to dir). */
+export function stateDirIn(base: string): string | null {
   const candidates = basename(base) === 'v3' ? [base] : [join(base, 'v3'), base];
   return candidates.find((dir) => existsSync(join(dir, 'do')) || existsSync(join(dir, 'observability'))) ?? null;
+}
+
+export function findStateDir(project: string, persistTo?: string, boundary: string = project): { stateDir: string; tool: StateTool } | null {
+  for (const candidate of stateCandidates(project, persistTo, boundary)) {
+    const stateDir = stateDirIn(candidate.base);
+    if (stateDir !== null) return { stateDir, tool: candidate.tool };
+  }
+  return null;
 }
 
 export function within(child: string, parent: string): boolean {
@@ -288,7 +335,7 @@ function splitDoDir(name: string): { script: string; className: string } {
   return dash <= 0 ? { script: name, className: name } : { script: name.slice(0, dash), className: name.slice(dash + 1) };
 }
 
-function describeAgentFile(file: string, script: string, className: string, sizeBytes: number, modifiedAt: string): AgentFile {
+function describeAgentFile(file: string, script: string, className: string, sizeBytes: number, modifiedAt: string, tempDir?: string): AgentFile {
   const base = { script, className, file, sizeBytes, modifiedAt };
   try {
     return withReadOnlyDb(file, (db) => {
@@ -300,7 +347,7 @@ function describeAgentFile(file: string, script: string, className: string, size
         isThink: tablesPresent.includes('cf_agents_session_messages') || tablesPresent.includes('think_config'),
         error: null,
       };
-    });
+    }, { tempDir });
   } catch (error) {
     return { ...base, instanceName: null, tablesPresent: [], isThink: false, error: (error as Error).message };
   }
@@ -312,7 +359,7 @@ function readInstanceName(db: DatabaseSync, tables: Set<string>): string | null 
   return row?.name ?? null;
 }
 
-export function listAgents(stateDir: string, opts: { limit?: number } = {}): AgentList {
+export function listAgents(stateDir: string, opts: { limit?: number; tempDir?: string } = {}): AgentList {
   const limit = opts.limit ?? 200;
   const files: { file: string; script: string; className: string; sizeBytes: number; modifiedAt: string }[] = [];
   const realState = realPathOrNull(stateDir);
@@ -333,7 +380,7 @@ export function listAgents(stateDir: string, opts: { limit?: number } = {}): Age
   files.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt) || a.file.localeCompare(b.file));
   const agents = files
     .slice(0, limit)
-    .map(({ file, script, className, sizeBytes, modifiedAt }) => describeAgentFile(file, script, className, sizeBytes, modifiedAt));
+    .map(({ file, script, className, sizeBytes, modifiedAt }) => describeAgentFile(file, script, className, sizeBytes, modifiedAt, opts.tempDir));
   return { stateDir, agents, total: files.length, truncated: files.length > limit };
 }
 
@@ -664,7 +711,7 @@ const DEFAULT_OPTIONS: Required<Omit<ReadAgentOptions, 'sessionId'>> = {
   maxOutputBytes: DEFAULT_OUTPUT_BUDGET_BYTES,
 };
 
-export function readAgent(file: string, options: ReadAgentOptions = {}): AgentSnapshot {
+export function readAgent(file: string, options: ReadAgentOptions = {}, read: DbReadOptions = {}): AgentSnapshot {
   const opts = { ...DEFAULT_OPTIONS, ...options } as Required<ReadAgentOptions>;
   return withReadOnlyDb(file, (db) => {
     const present = tableNames(db);
@@ -688,5 +735,5 @@ export function readAgent(file: string, options: ReadAgentOptions = {}): AgentSn
     const thinkConfig = readThinkConfig(db, tables, opts, budget);
     const { messages, tree, sessions } = readMessages(db, tables, opts, budget);
     return { ...head, sessions, contextBlocks, messages, tree, compactions, scheduledJobs, thinkConfig, outputBudget: budget };
-  });
+  }, read);
 }

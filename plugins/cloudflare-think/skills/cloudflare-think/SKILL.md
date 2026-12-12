@@ -1,21 +1,30 @@
 ---
 name: cloudflare-think
-description: Version-pinned API reference and workflow for building Cloudflare Project Think agents with @cloudflare/think (the Think harness on the Agents SDK, Durable Objects and AI SDK v7). Use when writing, reviewing, debugging, testing or upgrading code that imports @cloudflare/think, extends the Think class, or touches Think lifecycle hooks, context blocks and memory, sessions, sub-agents and agent tools, scheduled tasks, messengers, actions, recovery, migration from the old Think framework (ThinkAgent_* classes), or inspecting deployed Think agents in a connected Cloudflare account (remote traces, Durable Object namespaces, Agent Memory).
+description: Version-pinned reference for building, testing, debugging and upgrading Cloudflare Think agents (@cloudflare/think) with the cf CLI, and for inspecting deployed Think agents. Takes precedence over the agents-sdk skill for Think code.
 ---
 
 # Cloudflare Think
 
 Think (`@cloudflare/think`) is an agent harness from Cloudflare. You subclass `Think`, which extends `Agent` from `agents`. Each instance is a Durable Object with SQLite. Think owns the chat loop (AI SDK v7 `streamText`), the conversation storage, context blocks, tools, recovery and scheduling. You override methods and set class fields.
 
+## Other installed skills
+
+- For any code that imports `@cloudflare/think` or extends `Think`, this skill overrides the agents-sdk skill's `references/think.md` and its chat-agent install line. That page is stale. Use agents-sdk only for base-Agent topics this skill does not cover (MCP servers, email, voice).
+- For `cf` commands this skill does not list, load the cf-cli skill. For raw local binding data, load workers-development (Local Explorer).
+
 ## Version pin
 
-- Code: `@cloudflare/think` **0.25.2**, with `agents` **0.36.0** and `ai` ^7.
-- Docs: the cleaned Cloudflare pages in `references/` still describe **0.24.0**. Where they disagree with 0.25.2, `references/api-inventory.md` is right (checked against the shipped `.d.ts` files). The main traps:
+- Code: `@cloudflare/think` **0.25.2**, with `agents` **0.36.0**, `ai` ^7 and the `cf` CLI **1.1.0**.
+- Docs: the generated Cloudflare pages in `references/` still describe Think **0.24.0** and use Wrangler. Where they disagree with 0.25.2, `references/api-inventory.md` is right (checked against the shipped `.d.ts` files). The main traps:
   - `getScheduledTasksScope()` was removed in 0.25.0.
   - `this.context` is now typed `Context`.
-  - `TurnConfig.system` is deprecated in favour of `instructions`.
-  - `afterToolCall` reads `toolExecutionMs` and `toolOutput`.
+  - `TurnConfig.system` and `experimental_telemetry` are deprecated: use `instructions` and `telemetry`.
+  - `afterToolCall` reads `toolExecutionMs` and `toolOutput`, not `durationMs`, `success`, `output` or `error`.
+  - Use `this.dynamicAgents.get(Cls, name)` and its siblings, not `subAgent()` / `abortSubAgent()` / `deleteSubAgent()` / `hasSubAgent()` / `listSubAgents()`.
   - The default system prompt is not `"You are a helpful assistant."`.
+  - Since 0.25.0 a reply continued after a client tool result, an approval or a durable pause is stored as one assistant message, not two.
+  - Install Think with its required peers: `npm install @cloudflare/think @cloudflare/computer agents ai zod`. Add `@chat-adapter/telegram` for Telegram. `think-messengers.md` leaves out `@cloudflare/computer` and `zod`.
+- `references/deprecations.md` lists every deprecated API found in the installed packages, with its replacement. Never write code that uses a name from that list.
 - If the project has a different version installed, run `bb think docs check` first. Different minor versions in 0.x can break code.
 
 ## Before writing Think code
@@ -24,14 +33,14 @@ Read the relevant reference first. Do not write Think code from memory: the API 
 
 | Task | Read |
 | --- | --- |
-| Any Think code: overrides, fields, defaults, exports, peer deps | `api-inventory.md` |
-| New project, Worker entry, wrangler config | `think-getting-started.md`, `think.md` |
+| Any Think code: overrides, fields, defaults, exports, peer deps | `api-inventory.md`, `deprecations.md` |
+| New project, Worker config, `cf` commands, secrets, deploy | `cf-projects.md` first, then `think-getting-started.md` and `think.md` for the code |
 | Overrides and class fields | `think-configuration.md` |
 | Hooks (`beforeTurn`, `beforeToolCall`, `onChatResponse`, ...) | `think-lifecycle-hooks.md` |
 | Tools, MCP, workspace, fetch tools | `think-tools.md`, `think-client-tools.md` |
 | Context blocks, memory, external memory, Agent Memory | `memory.md`, `think-context.md`, `concepts-context.md` |
 | Conversation storage, compaction, media eviction | `think-sessions.md`, `concepts-sessions.md`, `runtime-capabilities-sessions.md` |
-| Sub-agents, agent tools | `think-sub-agents.md`, `agent-class-agent-tools.md` |
+| Sub-agents, agent tools | `think-sub-agents.md`, `agent-class-agent-tools.md` (both still show the deprecated `subAgent()`) |
 | Agent base class: `setState`/`initialState`, `schedule`/`scheduleEvery`, `onConnect`/`onMessage`/`onRequest`, `@callable`, `broadcast`, `keepAlive` | `agent-base.md` |
 | `saveMessages`, `submitMessages`, `runTurn`, `chat` | `think-programmatic-submissions.md`, `think.md` |
 | Scheduled tasks | `think-scheduled-tasks.md` |
@@ -42,8 +51,9 @@ Read the relevant reference first. Do not write Think code from memory: the API 
 | Skills (`getSkills`) | `tools-skills.md` |
 | Tests, mock models | `testing.md`, `getting-started-testing-your-agent.md` |
 | Upgrading from the pre-0.16 framework (`think init`, `virtual:think/entry`) | `migration-0.16.md` |
+| Cloudflare account, remote traces, deployed agents, Agent Memory API | `cloudflare-account.md` |
 
-To get a page in the terminal, run `bb think docs <topic>` (for example `bb think docs lifecycle-hooks` or `bb think docs api-inventory`). `bb think docs` alone lists the topics.
+To get a page in the terminal, run `bb think docs <topic>` (for example `bb think docs lifecycle-hooks` or `bb think docs cf-projects`). `bb think docs` alone lists the topics.
 
 ## API map
 
@@ -86,44 +96,42 @@ export default {
   - model tools `set_context` and `search_context`
   - `this.context.setBlock` / `appendToBlock` / `refreshSystemPrompt`
   - The session store is not pluggable.
-- Sub-agents: `subAgent(cls, name)`, `parentAgent(cls)`, `agentTool(cls, opts)` from `agents/agent-tools`, `runAgentTool`, `routeSubAgentRequest`.
-- Subpaths: `/react` (`useAgentChat`), `/workflows`, `/messengers`, `/messengers/telegram`, `/tools/fetch`, `/tools/sandbox`, `/tools/extensions`, `/extensions`, and the deprecated `/tools/execute` and `/tools/browser`.
+- Sub-agents: `this.dynamicAgents.get(cls, name)` (also `abort`, `delete`, `has`, `list`), `parentAgent(cls)`, `agentTool(cls, opts)` from `agents/agent-tools`, `runAgentTool`, `routeSubAgentRequest`, `getSubAgentByName`.
+- Subpaths: `/react` (`useAgentChat`), `/workflows`, `/messengers`, `/messengers/telegram`, `/tools/fetch`, `/tools/extensions`, `/extensions`. `/tools/sandbox` is a stub in 0.25.2: `createSandboxTools` returns `{}` and registers no tools. `/tools/execute` and `/tools/browser` are deprecated.
 
 ## Rules
 
-- Export every Think class from the Worker entry. Each one needs a Durable Object binding and a `new_sqlite_classes` migration in `wrangler.jsonc`. Never edit past migrations.
+- Every new project uses the `cf` CLI and `cloudflare.config.ts` (`cf-projects.md`). Never create `wrangler.jsonc`, `wrangler.json` or `wrangler.toml`, and never hand-write `wrangler.config.ts`.
+- The generated pages show Wrangler config and commands. In a `cf` project, translate them with the table in `cf-projects.md` (`wrangler dev` becomes `cf dev`, `durable_objects` becomes `bindings.durableObject`, and so on).
+- A project with a Wrangler config and no `cloudflare.config.ts` is a legacy Wrangler project. Keep using Wrangler for dev, build and deploy there (Cloudflare's own rule). Offer `cf migrate --dry-run`, then `cf migrate`, only when the user asks to migrate.
+- Export every Think class from the Worker entry, and give each one a Durable Object binding:
+  - `cf`: declare the class in `worker.exports` with `exports.durableObject({ storage: "sqlite" })`, and bind it in `worker.env` with `bindings.durableObject({ worker: "<this worker's name>", exportName: "<Class>" })`. Keep the env binding even though `cf migrate` suggests `ctx.exports`: `routeAgentRequest` finds agents by scanning `env`.
+  - Legacy Wrangler: a `durable_objects` binding and a `new_sqlite_classes` migration. Never edit past migrations. When migrating to `cf`, declare every live class in `worker.exports` and do not copy the migration history.
 - Projects from the old framework must keep the `ThinkAgent_*` / `ThinkSubAgent_*` class names (`migration-0.16.md`).
 - Model writes to context blocks do not change the frozen system prompt. Use `whenChanged: "remind"` only for values that must change mid-conversation.
 - In tests, script models with `MockLanguageModelV4` from `ai/test` (`testing.md`). Do not call real providers.
 
-## Commands
+## Plugin commands and tools
 
-| Command | Use it when |
-| --- | --- |
-| `bb think doctor [path]` | After setting up or changing a Think project, or when an agent misbehaves at startup: checks the project's Think setup and reports problems |
-| `bb think docs check` | Before relying on these references: compares the installed `@cloudflare/think` with the pinned 0.25.2 |
-| `bb think docs [topic]` | To print a reference page |
-| `bb think state [path]` | To inspect a local `wrangler dev` agent's stored transcript, context blocks and scheduled tasks |
-| `bb think trace [path]` | To see a local turn's timeline (model calls, tools, durations) |
-| `bb think trace --remote [--worker <script>] [--agent <Class>[/<instance>]] [--since 1h]` | To see turns of a deployed agent (needs a Cloudflare connection) |
-| `bb think deployed [--all] [--objects]` | To find deployed Workers whose Durable Object classes look like Agent/Think classes |
-| `bb think memory …` | To read Cloudflare Agent Memory (private beta): namespaces, profiles, memories, recall |
-| `bb think connect status` | To see whether a Cloudflare account is connected and what its token can read |
+All `bb think` commands accept `--json`. The project commands (`doctor`, `state`, `trace` without `--remote`) also accept `--host <hostId>` to read a project on another machine, and `state` and `trace` accept `--persist-to <dir>` when the dev server was started with one.
 
-## Connecting a Cloudflare account
+| Command | Agent tool | Use it when |
+| --- | --- | --- |
+| `bb think doctor [path]` | `think_doctor` | After setting up or changing a Think project, or when an agent misbehaves at startup. Checks packages, peers, the Worker config (`cloudflare.config.ts`, or a legacy Wrangler config), class exports, removed and deprecated imports, and declared schedules |
+| `bb think state [path] [--agent <name>] [--limit] [--messages]` | `think_state` | To list local dev agents, or read one agent's stored transcript, context blocks, scheduled jobs, compactions and task runs |
+| `bb think trace [path] [--instance <name>] [--limit]` | `think_trace` | To see a local turn's timeline: model calls, tools, durations, persist steps |
+| `bb think trace --remote [--worker <script>] [--agent <Class>[/<instance>]] [--since 1h]` | `think_remote_trace` | To see turns of a deployed agent (needs a Cloudflare connection) |
+| `bb think deployed [--worker] [--all] [--objects]` | `think_deployed` | To find deployed Workers whose Durable Object classes look like Agent or Think classes |
+| `bb think memory [profiles\|list\|get\|recall\|summary] …` | `think_memory_recall` (recall only) | To read Cloudflare Agent Memory (private beta) |
+| `bb think connect --token-stdin [--account <id>]`, `connect status`, `connect --mcp`, `disconnect` | | To store, check or remove the Cloudflare API token, or print how to add Cloudflare's OAuth MCP servers |
+| `bb think docs [topic]`, `bb think docs check` | | To print a reference page, or compare the installed `@cloudflare/think` with the pinned 0.25.2 |
 
-Remote commands and the tools `think_remote_trace`, `think_deployed` and `think_memory_recall` need a Cloudflare API token stored on the bb server. Read `references/cloudflare-account.md` (or run `bb think docs cloudflare-account`) for the details:
-- the minimum token permissions per command;
-- what remote traces cannot show compared with local ones (no `chat_turn`, `persist_*`, storage ops or logs);
-- the error codes;
-- Cloudflare's official MCP servers and how to sign in to them.
-
-- If a tool says Cloudflare is not connected, tell the user to create a read-only, account-scoped token at https://dash.cloudflare.com/profile/api-tokens and run `printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin` in their own terminal. **Never ask for the token in chat**, and never pass a token on a command line yourself.
-- `bb think connect` with no token prints the permission list. `bb think connect status` shows the account, the token status and which commands the token can serve. It never shows the token.
-- The token is shared by everyone using that bb server. Recommend Workers Metadata Read-Only, which covers both `trace --remote` and `deployed`. Add Agent Memory › Write only if memory is needed.
-- For OAuth access to Cloudflare's official MCP servers (`https://mcp.cloudflare.com/mcp` and the Agents SDK docs at `https://agents.cloudflare.com/mcp`), run `bb think connect --mcp`. It prints the `bb mcp-gateway add` / `sign-in` / `test` commands, because the plugin cannot add MCP connections itself. Agents can request the same with `bb_mcp_add_connection` and `bb_mcp_sign_in`, which ask the user for approval.
-- Everything remote was built from Cloudflare's documented contracts and is UNVERIFIED-LIVE. If a field looks wrong, compare it with `--json` output and the Cloudflare dashboard.
+- Local state comes from the dev server's state directory: `.cloudflare/state/v3` for `cf dev`, `.wrangler/state/v3` for a legacy `wrangler dev`, or `<dir>/v3` with `--persist-to <dir>`. Run the dev server and send the agent a message first.
+- `bb think state` / `trace` give Think-aware views: context blocks, the `chat_turn` timeline, model and tool calls, scheduled tasks. Local Explorer, at `<dev server URL>/cdn-cgi/local/explorer`, shows raw Durable Object SQLite rows, other bindings, logs and traces, and can trigger cron. Both read the same local run.
+- Limits: the project tools read only directories inside the thread environment (its additional paths, or the current directory outside a thread), and refuse without an environment. Human output stops at 60,000 characters, and one agent snapshot or trace read stays within 4 MiB. The host machine needs Node 22.13 or later for `node:sqlite`.
+- Settings: `apiToken` (secret), `accountId`, `accountName`. `connect` sets all three. `docsMcp` (default on) adds Cloudflare's two sign-in-free docs MCP servers (agents.cloudflare.com/mcp, docs.mcp.cloudflare.com/mcp) to Claude Code, Codex and HTTP-MCP ACP agent sessions, from the next session start.
+- The remote tools are always offered, and refuse with instructions until a token is connected. If one does, tell the user to create a read-only, account-scoped token and run `printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin` in their own terminal. **Never ask for the token in chat**, and never put a token on a command line yourself. Everything else (permissions per command, what remote traces lack, error codes, Cloudflare's MCP servers) is in `cloudflare-account.md`.
 
 ## Refreshing these references
 
-The pages in `references/` (except the hand-written `agent-base.md`, `api-inventory.md`, `memory.md`, `migration-0.16.md`, `testing.md`) are generated by `scripts/refresh-docs.ts` from https://developers.cloudflare.com/agents/llms.txt. `docs-snapshot.json` records the versions and the hash of each page. After a refresh, re-check `api-inventory.md` and `agent-base.md` against the new `.d.ts` files.
+`scripts/refresh-docs.ts` generates the pages in `references/` from https://developers.cloudflare.com/agents/llms.txt, except the hand-written `agent-base.md`, `api-inventory.md`, `cf-projects.md`, `cloudflare-account.md`, `deprecations.md`, `memory.md`, `migration-0.16.md` and `testing.md`. `docs-snapshot.json` records the versions and the hash of each page. Generated pages are not patched, so corrections live in `api-inventory.md`, `deprecations.md` and the Version pin list above. After a refresh, re-check `api-inventory.md`, `agent-base.md`, `memory.md` and `deprecations.md` against the new `.d.ts` files.

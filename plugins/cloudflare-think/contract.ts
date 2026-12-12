@@ -16,6 +16,14 @@ const stateTarget = {
   persistTo: z.string().min(1).max(4096).optional(),
 };
 
+// Where local dev state was looked for, cf-first: `.cloudflare/state` (cf dev), then legacy `.wrangler/state`,
+// or only the --persist-to directory. Optional so remote results and older hosts stay valid.
+export const STATE_TOOLS = ['cf', 'wrangler', 'persist-to'] as const;
+const stateLookup = {
+  stateTool: z.enum(STATE_TOOLS).nullable().optional(),
+  candidates: z.array(z.object({ tool: z.enum(STATE_TOOLS), dir: z.string(), found: z.boolean() })).max(4).optional(),
+};
+
 const capped = z.object({ text: z.string(), length: z.number(), truncated: z.boolean() });
 const section = <T extends z.ZodType>(item: T) => z.object({ items: z.array(item).max(1000), total: z.number(), truncated: z.boolean() });
 export const MAX_COUNT_KEYS = 50;
@@ -54,6 +62,7 @@ const agentList = z.object({
   path: z.string(),
   searched: z.string(),
   stateDir: z.string().nullable(),
+  ...stateLookup,
   agents: z.array(agentFile).max(500),
   total: z.number(),
   truncated: z.boolean(),
@@ -205,6 +214,7 @@ const turnsResult = z.object({
   path: z.string(),
   searched: z.string(),
   stateDir: z.string().nullable(),
+  ...stateLookup,
   stores: z.array(z.object({
     file: z.string(),
     missingTables: z.array(z.string()),
@@ -248,7 +258,7 @@ export const hostContract = defineRpcContract({
       agent: z.string().min(1).max(4096),
       limits: readAgentLimits.optional(),
     }).strict(),
-    output: z.object({ path: z.string(), stateDir: z.string(), snapshot: agentSnapshot }),
+    output: z.object({ path: z.string(), stateDir: z.string(), ...stateLookup, snapshot: agentSnapshot }),
   },
   readTurns: {
     experimental_retryable: true,
@@ -274,3 +284,4 @@ export type DoctorResult = z.infer<typeof doctorReport>;
 export type AgentListResult = z.infer<typeof agentList>;
 export type AgentSnapshotResult = z.infer<typeof agentSnapshot>;
 export type TurnsResultOutput = z.infer<typeof turnsResult>;
+export type StateLookupOutput = Pick<AgentListResult, 'searched' | 'stateTool' | 'candidates'>;

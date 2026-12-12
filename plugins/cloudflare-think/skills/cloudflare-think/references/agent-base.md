@@ -125,3 +125,4 @@ Heartbeats use the alarm, not schedule rows. In a sub-agent (facet) they are del
 - `this.name` is the instance name, and `this.env` holds the Worker bindings.
 - `destroy()` deletes the agent's storage and schedules.
 - `runFiber(name, fn)` and `onFiberRecovered`: durable fibers (Think uses them for chat recovery; see `think-recovery.md`).
+- Sub-agents: `this.dynamicAgents.get/abort/delete/has/list` (agents 0.23.0). The `subAgent`, `abortSubAgent`, `deleteSubAgent`, `hasSubAgent` and `listSubAgents` methods are deprecated aliases (`api-inventory.md`, "Sub-agents and agent tools"; full list in `deprecations.md`).

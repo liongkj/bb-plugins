@@ -12,8 +12,12 @@ import type { AttrValue, Attributes, ModelCall, TimelineEntry, ToolExecution, Tu
 
 /**
  * Read-only Cloudflare operations behind `bb think connect|trace --remote|deployed|memory`.
- * Every contract here comes from the OpenAPI schema and docs cited in .research/cf-api.md and is
- * UNVERIFIED-LIVE: no Cloudflare account was available while writing it.
+ * Every contract here comes from Cloudflare's OpenAPI schema (github.com/cloudflare/api-schemas) and the
+ * developers.cloudflare.com pages cited in skills/cloudflare-think/references/cloudflare-account.md, and is
+ * UNVERIFIED-LIVE: no Cloudflare account was available while writing it. Paths, query keys and
+ * request bodies were cross-checked against the cf CLI 1.1.0 command schemas (agent-memory,
+ * durable-objects, agents traces) on 2026-12-12; cf ships no response schemas, so the response
+ * shapes below still come from the docs.
  */
 
 // ---------------------------------------------------------------------------------------------
@@ -28,8 +32,15 @@ export const PERMISSIONS = {
 
 const MEMORY_ACCESS_HINT =
   'Agent Memory is a private beta: the account must be enrolled, and the token needs Account › Agent Memory › Write.';
-const TRACE_ACCESS_HINT =
-  'The agent traces API is beta; the Worker must deploy with observability.traces.enabled and observability.agents.enabled.';
+/**
+ * cf's typed config (cf 1.1.0) has `worker.observability.traces` but no `agents` key, while Cloudflare's
+ * tracing docs require `observability.agents.enabled` (shown in Wrangler form). How cf sets that flag is
+ * UNVERIFIED, so the hint names both forms instead of guessing a cf key.
+ */
+export const TRACE_OPT_IN =
+  'deploy the Worker with traces on (cloudflare.config.ts: `worker.observability: { traces: { enabled: true } }`, then `cf deploy`) '
+  + 'and with the agent-traces opt-in `observability.agents.enabled = true` (documented in Wrangler form; cf\'s typed config has no `agents` key yet, so this is UNVERIFIED under cf)';
+const TRACE_ACCESS_HINT = `The agent traces API is beta: ${TRACE_OPT_IN}.`;
 
 // ---------------------------------------------------------------------------------------------
 // Tokens and accounts
@@ -325,7 +336,7 @@ export async function queryThinkTurns(client: CloudflareClient, options: RemoteT
   if (!seen.usage) absent.push('per-span token usage (gen_ai.usage.* not found; trace-level totals used where available)');
   if (!seen.cfAttrs) absent.push('cloudflare.agents.* attributes (trigger, channel, request id, finish reason)');
   if (list.items.length === 0) {
-    notes.push('No agent traces in the window. The Worker must deploy with observability.traces.enabled = true and observability.agents.enabled = true; retention is 7 days.');
+    notes.push(`No agent traces in the window. To record them, ${TRACE_OPT_IN}. Retention is 7 days. Console logs are not agent traces: \`cf observability tail --worker <name>\` streams them (needs Workers Logs).`);
   }
 
   return {

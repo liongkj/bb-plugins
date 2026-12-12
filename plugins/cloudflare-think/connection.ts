@@ -37,6 +37,14 @@ export const CONNECTION_SETTINGS = {
     description: 'Display only; set by `bb think connect`.',
     default: '',
   },
+  docsMcp: {
+    type: 'boolean',
+    label: 'Cloudflare docs MCP servers',
+    description:
+      'Add the sign-in-free Cloudflare docs MCP servers (Agents SDK docs and developers.cloudflare.com search) to Claude Code, Codex and HTTP-MCP ACP agent sessions. '
+      + 'Takes effect when a thread next starts or resumes its agent session.',
+    default: true,
+  },
 } as const;
 
 export type ConnectionSettings = PluginSettingsHandle<typeof CONNECTION_SETTINGS>;
@@ -46,6 +54,14 @@ export type RemoteDeps = { fetch?: FetchLike; sleep?: ClientOptions['sleep']; no
 
 export const CONNECT_COMMAND = `printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin`;
 
+/**
+ * cf and Wrangler read CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID (and cf keeps its own `cf auth login`);
+ * none of that reaches this plugin, and its token never reaches cf.
+ */
+export const TOKEN_PARITY_NOTE =
+  'This token is separate from cf\'s own login (`cf auth login`, checked with `cf auth whoami`) and from the CLOUDFLARE_API_TOKEN that cf and Wrangler read: '
+  + 'connecting here does not log cf in, and logging cf in does not connect the plugin. Use a dedicated read-only token rather than a deploy token.';
+
 export const PERMISSION_ROWS: readonly { command: string; permission: string }[] = [
   { command: 'connect, connect status', permission: PERMISSIONS.connect },
   { command: 'trace --remote', permission: PERMISSIONS.trace },
@@ -53,7 +69,7 @@ export const PERMISSION_ROWS: readonly { command: string; permission: string }[]
   { command: 'memory …', permission: PERMISSIONS.memory },
 ];
 
-export type McpServer = { name: string; slug: string; url: string; recommended: boolean; covers: string; auth: string };
+export type McpServer = { name: string; slug: string; url: string; recommended: boolean; covers: string; auth: string; signIn: boolean };
 
 /** From developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare (2026-12-12). */
 export const CLOUDFLARE_MCP_SERVERS: readonly McpServer[] = [
@@ -64,6 +80,7 @@ export const CLOUDFLARE_MCP_SERVERS: readonly McpServer[] = [
     recommended: true,
     covers: 'the whole Cloudflare API through the search/execute Code Mode tools (agent traces, telemetry, Durable Objects, Agent Memory), plus docs and whoami',
     auth: 'OAuth: sign in and pick the permissions on Cloudflare',
+    signIn: true,
   },
   {
     name: 'Cloudflare Agents docs',
@@ -71,7 +88,8 @@ export const CLOUDFLARE_MCP_SERVERS: readonly McpServer[] = [
     url: 'https://agents.cloudflare.com/mcp',
     recommended: true,
     covers: 'search of the Agents SDK (and Think) documentation',
-    auth: 'UNVERIFIED-LIVE: may need no sign-in; run test after adding',
+    auth: 'none (no sign-in; initialize and tools/list answered without credentials on 2026-12-12)',
+    signIn: false,
   },
   {
     name: 'Cloudflare docs',
@@ -79,7 +97,8 @@ export const CLOUDFLARE_MCP_SERVERS: readonly McpServer[] = [
     url: 'https://docs.mcp.cloudflare.com/mcp',
     recommended: false,
     covers: 'search of all developers.cloudflare.com documentation',
-    auth: 'UNVERIFIED-LIVE: may need no sign-in; run test after adding',
+    auth: 'none (no sign-in; initialize and tools/list answered without credentials on 2026-12-12)',
+    signIn: false,
   },
 ];
 
@@ -92,6 +111,45 @@ export function mcpCommands(): string[] {
     `bb mcp-gateway test ${api!.slug}`,
     ...rest.flatMap((server) => [add(server), `bb mcp-gateway test ${server.slug}`]),
   ];
+}
+
+/** The sign-in-free servers, which the plugin adds to agent sessions itself while `docsMcp` is on. */
+export const DOCS_MCP_SERVERS: readonly McpServer[] = CLOUDFLARE_MCP_SERVERS.filter((server) => !server.signIn);
+
+/** Same array every call, so a resumed session sees unchanged servers. */
+const CONTRIBUTED_DOCS_MCP = DOCS_MCP_SERVERS.map((server) => Object.freeze({ name: server.slug, url: server.url }));
+
+export function contributedDocsMcp(enabled: boolean): readonly { name: string; url: string }[] | null {
+  return enabled ? CONTRIBUTED_DOCS_MCP : null;
+}
+
+export const MCP_GATEWAY_EXPERIMENT = 'bb settings experiment mcpGateway true';
+export const MCP_SETTINGS_PATH = 'Settings → MCP connections';
+
+/** `bb think connect --mcp`: the Settings UI first (bb 0.52), then the terminal commands. */
+export function mcpGuide(options: { docsContributed: boolean }): string {
+  const [api] = CLOUDFLARE_MCP_SERVERS;
+  const docs = DOCS_MCP_SERVERS.map((server) => `  ${server.slug}  ${server.url}  ${server.covers}`);
+  return [
+    `Cloudflare's official MCP servers. ${api!.name} (${api!.url}) covers ${api!.covers}.`,
+    '',
+    'In the bb app:',
+    '  1. Settings → Experiments: turn on MCP connections.',
+    `  2. ${MCP_SETTINGS_PATH}: add ${api!.url}. bb shows a sign-in card in the thread the first time an agent uses it; sign in and pick the permissions on Cloudflare.`,
+    '',
+    'Or from a terminal (sign-in runs in the terminal):',
+    `  ${MCP_GATEWAY_EXPERIMENT}`,
+    ...mcpCommands().slice(0, 3).map((command) => `  ${command}`),
+    '',
+    options.docsContributed
+      ? 'Docs servers (no sign-in): this plugin adds them to Claude Code, Codex and HTTP-MCP ACP agent sessions while its docsMcp setting is on (it is), from the next session start:'
+      : 'Docs servers (no sign-in): the plugin\'s docsMcp setting is off, so add them yourself or turn it on with `bb plugin config cloudflare-think set docsMcp true`:',
+    ...docs,
+    ...(options.docsContributed ? [] : mcpCommands().slice(3).map((command) => `  ${command}`)),
+    '',
+    `The MCP sign-in is separate from \`bb think connect\` (the plugin's own read-only API token) and from cf's login (\`cf auth login\`).`,
+    '',
+  ].join('\n');
 }
 
 export type OpenConnection = { client: CloudflareClient; accountId: string | null; accountName: string | null };

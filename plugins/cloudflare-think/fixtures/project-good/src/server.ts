@@ -76,7 +76,7 @@ export class ProtoAgent extends Think<Env> {
 		}
 		let schedules: unknown = null;
 		try {
-			schedules = (this as any).getSchedules?.() ?? null;
+			schedules = (this as any).listSchedules?.() ?? null;
 		} catch (e) {
 			schedules = `error: ${(e as Error).message}`;
 		}

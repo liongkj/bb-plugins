@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { cap, containedReal, realPathOrNull, tableNames, toIso, withReadOnlyDb, type Capped } from './state.js';
+import { cap, containedReal, realPathOrNull, tableNames, toIso, withReadOnlyDb, type Capped, type DbReadOptions } from './state.js';
 
 export type AttrValue = null | boolean | number | string | AttrValue[] | { [key: string]: AttrValue };
 export type Attributes = Record<string, AttrValue>;
@@ -236,6 +236,7 @@ type SpanRow = {
   depth?: number;
 };
 
+// Same relative path under `.cloudflare/state/v3` (cf dev, observed with cf 1.1.0) and legacy `.wrangler/state/v3`.
 const TRACE_STORE_DIR = join('observability', 'miniflare-wobs-trace-store');
 const STORAGE_SPAN = /^durable_object_storage_/;
 
@@ -461,7 +462,7 @@ const DEFAULT_OPTIONS = {
  * (`cloudflare.agents.session.id`), which Think also emits as `gen_ai.conversation.id`.
  * The newest `limit` matching turns are returned, oldest first.
  */
-export function readTurns(traceDbFile: string, options: ReadTurnsOptions = {}): TurnsResult {
+export function readTurns(traceDbFile: string, options: ReadTurnsOptions = {}, read: DbReadOptions = {}): TurnsResult {
   const opts = { ...DEFAULT_OPTIONS, ...options };
   return withReadOnlyDb(traceDbFile, (db) => {
     const tables = new Set(tableNames(db));
@@ -487,5 +488,5 @@ export function readTurns(traceDbFile: string, options: ReadTurnsOptions = {}): 
       truncated: matching.length > selected.length,
       rootDecodeErrors,
     };
-  });
+  }, read);
 }

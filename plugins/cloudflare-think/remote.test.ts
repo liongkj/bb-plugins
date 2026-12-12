@@ -11,12 +11,14 @@ import {
   classifyNamespace,
   listAccounts,
   listDeployedAgents,
+  listMemories,
   listMemoryNamespaces,
   listMemoryProfiles,
   parseAgentFilter,
   probeCapabilities,
   queryThinkTurns,
   recallMemory,
+  summarizeMemory,
   verifyToken,
 } from './remote.js';
 import { CloudflareClient } from './cloudflare.js';
@@ -185,7 +187,8 @@ test('queryThinkTurns falls back to the trace summary when spans are unavailable
   const denied = mockFetch({ [tracesPath]: [{ status: 403, body: fixture('observability-403.json') }] });
   await assert.rejects(
     queryThinkTurns(client(denied.fetch), { accountId: ACCOUNT, sinceMs: 3_600_000, limit: 5, now: NOW }),
-    (error: unknown) => error instanceof CloudflareApiError && error.kind === 'forbidden' && /Workers Observability › Read/.test(error.hint ?? ''),
+    (error: unknown) => error instanceof CloudflareApiError && error.kind === 'forbidden' && /Workers Observability › Read/.test(error.hint ?? '')
+      && /cloudflare\.config\.ts: `worker\.observability: \{ traces: \{ enabled: true \} \}`/.test(error.hint ?? ''),
   );
 });
 
@@ -194,7 +197,31 @@ test('queryThinkTurns explains an empty window', async () => {
   const { fetch } = mockFetch({ [tracesPath]: [{ body: empty }] });
   const result = await queryThinkTurns(client(fetch), { accountId: ACCOUNT, sinceMs: 3_600_000, limit: 5, now: NOW });
   assert.equal(result.turns.length, 0);
-  assert.match(result.notes.join('\n'), /observability\.agents\.enabled/);
+  const notes = result.notes.join('\n');
+  assert.match(notes, /cloudflare\.config\.ts: `worker\.observability: \{ traces: \{ enabled: true \} \}`, then `cf deploy`/);
+  assert.match(notes, /observability\.agents\.enabled = true`.*UNVERIFIED under cf/);
+});
+
+test('Agent Memory requests use the cf 1.1.0 query and body keys', async () => {
+  const profile = `/accounts/${ACCOUNT}/agent-memory/namespaces/support/profiles/user%2042`;
+  const { fetch, calls } = mockFetch({
+    [`GET ${profile}/memories`]: [{ body: fixture('memory-list.json') }],
+    [`POST ${profile}/summary`]: [{ body: fixture('memory-summary.json') }],
+    [`POST ${profile}/recall`]: [{ body: fixture('memory-recall.json') }],
+  });
+  const c = client(fetch);
+  const list = await listMemories(c, { accountId: ACCOUNT, namespace: 'support', profile: 'user 42', sessionId: 's-1', type: 'fact' });
+  assert.deepEqual(list.memories.map((m) => [m.id, m.type, m.sessionId]), [['01JZ7Q0X5V8M9K2R3T4W5Y6Z7B', 'fact', 's-1']]);
+  const query = calls.at(-1)!.url.searchParams;
+  assert.deepEqual([query.get('per_page'), query.get('session_id'), query.get('type')], ['100', 's-1', 'fact']);
+
+  assert.match((await summarizeMemory(c, { accountId: ACCOUNT, namespace: 'support', profile: 'user 42' })).summary, /prefer tea/);
+  assert.deepEqual(calls.at(-1)!.body, {});
+  await summarizeMemory(c, { accountId: ACCOUNT, namespace: 'support', profile: 'user 42', sessionId: 's-1' });
+  assert.deepEqual(calls.at(-1)!.body, { sessionId: 's-1' });
+
+  await recallMemory(c, { accountId: ACCOUNT, namespace: 'support', profile: 'user 42', query: 'tea?', thinkingLevel: 'high', responseLength: 'short' });
+  assert.deepEqual(calls.at(-1)!.body, { query: 'tea?', thinkingLevel: 'high', responseLength: 'short' });
 });
 
 test('listDeployedAgents keeps SQLite namespaces whose class looks like an agent, with object samples', async () => {

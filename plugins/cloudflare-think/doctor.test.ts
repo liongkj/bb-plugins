@@ -42,8 +42,86 @@ test('project-good has no errors or warnings', async () => {
   assert.deepEqual(ids(r, 'warn'), []);
   assert.equal(r.truncated, false);
   assert.equal(r.versions['@cloudflare/think']?.declared, '^0.25.2');
+  assert.deepEqual(ids(r), [], 'a cf project with traces, cf scripts and .cloudflare/types in tsconfig is clean');
+});
+
+test('project-wrangler-legacy stays on the legacy rule ids and is offered cf migrate', async () => {
+  const r = await doctorOf('project-wrangler-legacy');
+  assert.deepEqual(ids(r, 'error'), []);
+  assert.deepEqual(ids(r, 'warn'), []);
   assert.ok(ids(r).includes('wrangler.observability.traces'));
   assert.ok(ids(r).includes('source.decorators.toolchain'));
+  assert.equal(r.findings.filter(f => f.id.startsWith('cf.')).length, 0);
+  const migrate = find(r, 'wrangler.migrate-to-cf');
+  assert.equal(migrate.length, 1);
+  assert.equal(migrate[0]?.severity, 'info');
+  assert.match(migrate[0]?.fix ?? '', /cf migrate --dry-run.*cf migrate/);
+});
+
+test('project-cf-bad mirrors every Wrangler rule in cloudflare.config.ts syntax', async () => {
+  const r = await doctorOf('project-cf-bad');
+  const errs = ids(r, 'error');
+  for (const id of ['cf.compatibility-date.missing', 'cf.nodejs-compat.missing', 'cf.do.export-missing', 'cf.do.legacy-kv-storage', 'cf.do.unknown-class', 'cf.ai.missing', 'cf.package.type-module', 'source.model.invalid-id']) {
+    assert.ok(errs.includes(id), `missing ${id}: ${errs.join(',')}`);
+  }
+  assert.equal(r.findings.filter(f => f.id.startsWith('wrangler.')).length, 0, 'wrangler.jsonc is ignored when cloudflare.config.ts exists');
+  assert.equal(find(r, 'cf.wrangler-ignored').length, 1);
+  assert.equal(find(r, 'cf.wrangler-ignored')[0]?.severity, 'warn');
+  assert.deepEqual(find(r, 'cf.do.export-missing').map(f => f.message.split(' ')[2]).sort(), ['Retired', 'Unmigrated']);
+  assert.equal(find(r, 'cf.do.export-missing', 'Unmigrated')[0]?.line, 17, 'anchored on the exports key, not the import line');
+  assert.match(find(r, 'cf.do.export-missing', 'Retired')[0]?.message ?? '', /state "deleted"/);
+  assert.match(find(r, 'cf.do.legacy-kv-storage')[0]?.message ?? '', /KvBacked/);
+  assert.deepEqual(find(r, 'cf.do.unknown-class').map(f => f.message.match(/class (\w+)/)?.[1]).sort(), ['Ghost', 'Phantom']);
+  assert.equal(find(r, 'cf.do.unknown-class', 'Elsewhere').length, 0, 'bindings to another Worker are not checked against local exports');
+  assert.equal(find(r, 'cf.do.export-missing', 'Renamed').length, 0);
+  assert.deepEqual(find(r, 'cf.do.binding-missing').map(f => f.message.split(' ')[2]).sort(), ['BadModel', 'Orphan']);
+  assert.match(find(r, 'cf.do.binding-missing')[0]?.fix ?? '', /bindings\.durableObject\(\{ worker: "bad-cf"/);
+  assert.match(find(r, 'cf.ai.missing')[0]?.fix ?? '', /bindings\.ai\(\)/);
+  assert.match(find(r, 'cf.agent-memory.missing')[0]?.fix ?? '', /bindings\.agentMemory/);
+  assert.equal(find(r, 'cf.package.cf-missing').length, 1);
+  assert.deepEqual(find(r, 'cf.package.wrangler-script').map(f => f.fix), ['Use `cf dev`.', 'Use `cf workers versions create`.']);
+  assert.equal(find(r, 'cf.observability.traces').length, 1);
+  assert.equal(find(r, 'cf.types.tsconfig').length, 1);
+  for (const f of r.findings) assert.doesNotMatch(`${f.message} ${f.fix ?? ''}`, /Create wrangler|"compatibility_date"|durable_objects\.bindings/, f.id);
+});
+
+test('a computed cloudflare.config.ts yields info, not false errors', async () => {
+  const r = await doctorOf('project-cf-dynamic');
+  assert.deepEqual(ids(r, 'error'), []);
+  assert.match(find(r, 'cf.config.dynamic')[0]?.message ?? '', /name, env/);
+  assert.equal(find(r, 'cf.do.binding-missing').length, 0);
+  assert.equal(find(r, 'cf.ai.missing').length, 0);
+});
+
+test('project-cf-deprecated flags deprecated and removed APIs with their replacements', async () => {
+  const r = await doctorOf('project-cf-deprecated');
+  assert.deepEqual(ids(r, 'error'), []);
+  const dep = find(r, 'source.api.deprecated');
+  assert.ok(dep.every(f => f.severity === 'warn' && f.fix));
+  const has = (text: string, fix: RegExp) => {
+    const f = dep.find(d => d.message.includes(text));
+    assert.ok(f, `${text}\n${dep.map(d => d.message).join('\n')}`);
+    assert.match(f.fix ?? '', fix);
+  };
+  has('subAgent()', /dynamicAgents\.get/);
+  has('getSchedules()', /listSchedules/);
+  has('getSchedule(id)', /getScheduleById/);
+  has('toUIMessageStreamResponse', /createUIMessageStreamResponse/);
+  has('experimental_telemetry', /telemetry/);
+  has('onStepFinish', /onStepEnd/);
+  has('stableTimeoutMs', /Remove/);
+  has('maxOomRetries', /maxInterruptedAttempts/);
+  has('unstable_callable', /@callable/);
+  has('AgentNamespace', /DurableObjectNamespace/);
+  has('stepCountIs', /isStepCount/);
+  has('TurnConfig.system', /instructions/);
+  has('afterToolCall', /durationMs -> toolExecutionMs; success -> toolOutput\.type/);
+  has('onStateUpdate', /onStateChanged/);
+  assert.equal(find(r, 'source.api.removed', 'getScheduledTasksScope').length, 1);
+  const imports = find(r, 'source.import.deprecated');
+  assert.ok(imports.some(f => f.message.includes('agents/browser/ai') && /browserTool/.test(f.fix ?? '')));
+  assert.ok(imports.some(f => f.message.includes('container-legacy') && /ContainerBackend/.test(f.fix ?? '')));
+  assert.equal(find(r, 'cf.do.binding-missing').length, 0, 'Child is reached as a sub-agent');
 });
 
 test('project-bad-framework flags removed framework layer, peers and deprecations', async () => {
@@ -63,7 +141,8 @@ test('project-bad-framework flags removed framework layer, peers and deprecation
   assert.deepEqual(find(r, 'deps.peer.missing').map(f => f.message.split(' ')[0]).sort(), ['@cloudflare/think/react', '@cloudflare/think/react']);
   assert.ok(ids(r, 'warn').includes('think.version.unsupported'));
   assert.ok(ids(r, 'warn').includes('source.import.deprecated'));
-  assert.ok(ids(r, 'info').includes('source.import.codemode-backed'));
+  assert.ok(find(r, 'source.import.deprecated', '@cloudflare/think/tools/browser').length === 1);
+  assert.ok(find(r, 'package.think-cli-removed').every(f => /`wrangler (dev|types)`.*cf migrate/.test(f.fix ?? '')), 'legacy projects keep wrangler commands');
   assert.ok(ids(r, 'info').includes('source.class.generated-name'));
   assert.equal(find(r, 'wrangler.ai.missing').length, 0, 'getAIBinding override suppresses the ai binding requirement');
 });
@@ -195,7 +274,9 @@ test('agents-only projects get wrangler checks but no Think peer checks', async 
     'src/server.ts': 'import { Agent } from "agents";\nexport class Counter extends Agent<Env> {}',
   }));
   assert.equal(r.projectKind, 'agents');
-  assert.deepEqual(ids(r, 'error'), ['wrangler.missing']);
+  assert.deepEqual(ids(r, 'error'), ['cf.config.missing']);
+  assert.match(find(r, 'cf.config.missing')[0]?.fix ?? '', /cf init \.[\s\S]*cloudflare\.config\.ts/);
+  assert.doesNotMatch(find(r, 'cf.config.missing')[0]?.fix ?? '', /wrangler/i);
 });
 
 test('findings and source listings are capped', async () => {
@@ -356,4 +437,115 @@ test('nodeProjectFs follows workspace node_modules links inside the allowed root
   } finally {
     await rm(base, { recursive: true, force: true });
   }
+});
+
+const cfConfig = (worker: string, head = 'import { bindings, defineConfig, exports } from "cf/config";') => `${head}
+export default defineConfig({ worker: ${worker} });`;
+const goodWorker = `{
+  name: "bot", entrypoint: "src/server.ts", compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
+  observability: { traces: { enabled: true } },
+  env: { Bot: bindings.durableObject({ worker: "bot", exportName: "Bot" }), AI: bindings.ai() },
+  exports: { Bot: exports.durableObject({ storage: "sqlite" }) },
+}`;
+const cfPkg = (extra: Record<string, unknown> = {}) => JSON.stringify({ name: 'x', type: 'module', dependencies: baseDeps, devDependencies: { cf: '^1.1.0' }, ...extra });
+const cfDoctor = (files: Record<string, string>) => runDoctor(memoryFs({
+  'package.json': cfPkg(), 'cloudflare.config.ts': cfConfig(goodWorker), 'src/server.ts': goodServer,
+  'tsconfig.json': JSON.stringify({ extends: 'agents/tsconfig', include: ['src', '.cloudflare/types'] }), ...files,
+}));
+
+test('a minimal cf project is clean and cf.* rules pass', async () => {
+  const r = await cfDoctor({});
+  assert.deepEqual(r.findings.map(f => f.id), []);
+});
+
+test('cf: worker name, entrypoint and observability are required or suggested', async () => {
+  const r = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('name: "bot", entrypoint: "src/server.ts", ', '').replace('observability: { traces: { enabled: true } },', '')) });
+  assert.ok(ids(r, 'error').includes('cf.worker-name.missing'));
+  assert.ok(ids(r, 'error').includes('cf.entrypoint.missing'));
+  assert.equal(find(r, 'cf.observability.traces').length, 1);
+  assert.match(find(r, 'cf.observability.traces')[0]?.fix ?? '', /traces: \{ enabled: true \}/);
+  const off = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('enabled: true', 'enabled: false')) });
+  assert.match(find(off, 'cf.observability.traces')[0]?.message ?? '', /false/);
+});
+
+test('cf: an unreadable config is info only; aliases, defineWorker and an omitted worker field are understood', async () => {
+  const unparsed = await cfDoctor({ 'cloudflare.config.ts': 'import config from "./shared";\nexport default config;' });
+  assert.deepEqual(ids(unparsed, 'error'), []);
+  assert.equal(find(unparsed, 'cf.config.unparsed')[0]?.severity, 'info');
+  assert.equal(find(unparsed, 'cf.ai.missing').length, 0);
+  const aliased = await cfDoctor({
+    'cloudflare.config.ts': `import { bindings as b, defineConfig, defineWorker, exports as x } from "cf/config";
+export default defineConfig({ worker: defineWorker({
+  name: "bot", entrypoint: "src/server.ts", compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
+  observability: { traces: { enabled: true } },
+  env: { Bot: b.durableObject({ worker: "bot", exportName: "Bot" }), AI: b.ai() },
+  exports: { Bot: x.durableObject({ storage: "sqlite" }) },
+}) });`,
+  });
+  assert.deepEqual(aliased.findings.map(f => f.id), []);
+  const noWorker = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('{ worker: "bot", exportName: "Bot" }', '{ exportName: "Bot" }')) });
+  assert.deepEqual(noWorker.findings.map(f => f.id), ['cf.do.binding-worker-missing']);
+});
+
+test('cf: template literals with ${} are dynamic; plain-object exports are read by type', async () => {
+  const templated = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('name: "bot"', 'name: `bot-${process.env.STAGE}`')) });
+  assert.deepEqual(ids(templated, 'error'), []);
+  assert.match(find(templated, 'cf.config.dynamic')[0]?.message ?? '', /name/);
+  const plain = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('Bot: exports.durableObject({ storage: "sqlite" })', 'Bot: { type: "durable-object", storage: "sqlite" }, Flow: { type: "workflow" }')) });
+  assert.deepEqual(plain.findings.map(f => f.id), []);
+  const plainKv = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('exports.durableObject({ storage: "sqlite" })', '{ type: "durable-object", storage: "legacy-kv" }')) });
+  assert.deepEqual(plainKv.findings.map(f => f.id), ['cf.do.legacy-kv-storage']);
+  const plainGone = await cfDoctor({ 'cloudflare.config.ts': cfConfig(goodWorker.replace('exports.durableObject({ storage: "sqlite" })', '{ type: "durable-object", state: "deleted" }')) });
+  assert.deepEqual(plainGone.findings.map(f => f.id), ['cf.do.export-missing']);
+});
+
+test('cf: sub-agents reached through this.dynamicAgents need no env binding; getSubAgentByName is not deprecated', async () => {
+  const r = await cfDoctor({
+    'src/server.ts': `${goodServer}
+export class Helper extends Think<Env> {}
+export class Viaget extends Think<Env> {}
+export async function go(self: Bot) { return getSubAgentByName(self, Helper, "h1"); }
+export class Parent2 extends Bot { async run() { return this.dynamicAgents.get(Viaget, "v1"); } }`,
+    'cloudflare.config.ts': cfConfig(goodWorker.replace('AI: bindings.ai()', 'AI: bindings.ai(), Parent2: bindings.durableObject({ worker: "bot", exportName: "Parent2" })').replace('Bot: exports', 'Parent2: exports.durableObject({ storage: "sqlite" }), Bot: exports')),
+  });
+  assert.equal(find(r, 'cf.do.binding-missing').length, 0);
+  assert.equal(find(r, 'source.api.deprecated').length, 0);
+});
+
+test('cf.package rules: cf dependency, "type": "module", wrangler scripts and tsconfig types', async () => {
+  const r = await cfDoctor({
+    'package.json': JSON.stringify({ name: 'x', dependencies: baseDeps, scripts: { types: 'wrangler types', logs: 'wrangler tail', ok: 'cf dev' } }),
+    'tsconfig.json': JSON.stringify({ include: ['src'] }),
+  });
+  assert.equal(find(r, 'cf.package.cf-missing').length, 1);
+  assert.equal(find(r, 'cf.package.type-module')[0]?.severity, 'warn');
+  assert.deepEqual(find(r, 'cf.package.wrangler-script').map(f => f.fix), ['Use `cf workers types`.', 'Use `cf observability tail --worker <name>`.']);
+  assert.equal(find(r, 'cf.types.tsconfig').length, 1);
+});
+
+test('cf wins over wrangler: wrangler.* is ignored with a warning and think CLI fixes name cf commands', async () => {
+  const r = await cfDoctor({ 'wrangler.jsonc': '{ "name": "old" }', 'package.json': cfPkg({ scripts: { dev: 'think dev', init: 'think init' } }) });
+  assert.deepEqual(ids(r, 'warn'), ['cf.wrangler-ignored']);
+  assert.equal(r.findings.filter(f => f.id.startsWith('wrangler.')).length, 0);
+  assert.deepEqual(find(r, 'package.think-cli-removed').map(f => (f.fix ?? '').match(/`(cf [a-z ]+)/)?.[1]), ['cf dev', 'cf init ']);
+});
+
+test('deprecated-API rules do not fire on current APIs, strings or other libraries', async () => {
+  const r = await cfDoctor({
+    'src/server.ts': `${goodServer.replace('}\n}', '}\n  async x() { return [this.listSchedules(), this.getScheduleById("a"), "this.getSchedules()", this.dynamicAgents.list(Bot)]; }\n  afterToolCall({ toolName, toolOutput, toolExecutionMs }: never) { return [toolName, toolOutput, toolExecutionMs]; }\n  beforeTurn() { return { instructions: "x", telemetry: {} }; }\n}')}
+const other = { toUIMessageStreamResponse() {} };
+other.toUIMessageStreamResponse();
+const ui = useAgent({ onStateUpdate: () => {} });`,
+  });
+  assert.deepEqual(find(r, 'source.api.deprecated').map(f => f.message), []);
+  assert.equal(find(r, 'source.api.removed').length, 0);
+});
+
+test('afterToolCall destructuring of deprecated fields and ai-only helpers are flagged', async () => {
+  const r = await cfDoctor({
+    'src/server.ts': `import { generateObject } from "ai";
+${goodServer.replace('}\n}', '}\n  afterToolCall({ output, error }: never) { return [output, error, generateObject]; }\n}')}`,
+  });
+  assert.match(find(r, 'source.api.deprecated', 'afterToolCall')[0]?.fix ?? '', /output -> toolOutput\.output; error -> toolOutput\.error/);
+  assert.match(find(r, 'source.api.deprecated', 'generateObject')[0]?.fix ?? '', /generateText with output/);
 });

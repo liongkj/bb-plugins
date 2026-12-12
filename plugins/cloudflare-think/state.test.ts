@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findStateDir, KNOWN_TABLES, listAgents, readAgent } from './state.js';
+import { findStateDir, KNOWN_TABLES, listAgents, readAgent, stateCandidates, withReadOnlyDb } from './state.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const fixtureState = join(here, 'fixtures', 'wrangler-state', 'v3');
+// Copied from a cf 1.1.0 `cf dev` run (.cloudflare/state/v3), WAL checkpointed into the main files.
+const cfFixtureState = join(here, 'fixtures', 'cf-state', 'v3');
 
 function fixtureAgentFile(): string {
   const { agents } = listAgents(fixtureState);
@@ -17,19 +19,59 @@ function fixtureAgentFile(): string {
   return agents[0]!.file;
 }
 
-test('findStateDir resolves the default location and a --persist-to override', () => {
+test('findStateDir prefers cf dev state, falls back to legacy wrangler state, and honours --persist-to', () => {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'think-state-'));
   try {
     assert.equal(findStateDir(root), null);
     mkdirSync(join(root, '.wrangler', 'state', 'v3', 'do'), { recursive: true });
-    assert.equal(findStateDir(root), join(root, '.wrangler', 'state', 'v3'));
+    assert.deepEqual(findStateDir(root), { stateDir: join(root, '.wrangler', 'state', 'v3'), tool: 'wrangler' });
+    mkdirSync(join(root, '.cloudflare', 'state', 'v3', 'observability'), { recursive: true });
+    assert.deepEqual(findStateDir(root), { stateDir: join(root, '.cloudflare', 'state', 'v3'), tool: 'cf' });
     mkdirSync(join(root, 'custom', 'v3', 'observability'), { recursive: true });
-    assert.equal(findStateDir(root, 'custom'), join(root, 'custom', 'v3'));
-    assert.equal(findStateDir(root, join(root, 'custom', 'v3')), join(root, 'custom', 'v3'));
-    assert.equal(findStateDir(here, join('fixtures', 'wrangler-state')), fixtureState);
+    assert.deepEqual(findStateDir(root, 'custom'), { stateDir: join(root, 'custom', 'v3'), tool: 'persist-to' });
+    assert.deepEqual(findStateDir(root, join(root, 'custom', 'v3')), { stateDir: join(root, 'custom', 'v3'), tool: 'persist-to' });
+    assert.equal(findStateDir(root, 'missing'), null, '--persist-to never falls back to the default locations');
+    assert.equal(findStateDir(here, join('fixtures', 'wrangler-state'))?.stateDir, fixtureState);
+    assert.equal(findStateDir(here, join('fixtures', 'cf-state'))?.stateDir, cfFixtureState);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('cf state is looked up next to the nearest cloudflare.config.ts, within the boundary', () => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'think-cfroot-'));
+  try {
+    const app = join(root, 'app');
+    const sub = join(app, 'src', 'agents');
+    mkdirSync(sub, { recursive: true });
+    assert.deepEqual(stateCandidates(sub, undefined, root), [
+      { tool: 'cf', base: join(sub, '.cloudflare', 'state') },
+      { tool: 'wrangler', base: join(sub, '.wrangler', 'state') },
+    ]);
+    writeFileSync(join(app, 'cloudflare.config.ts'), 'export default {};\n');
+    assert.equal(stateCandidates(sub, undefined, root)[0]!.base, join(app, '.cloudflare', 'state'));
+    assert.equal(stateCandidates(sub, undefined, sub)[0]!.base, join(sub, '.cloudflare', 'state'), 'the walk stops at the boundary');
+    mkdirSync(join(app, '.cloudflare', 'state', 'v3', 'do'), { recursive: true });
+    assert.deepEqual(findStateDir(sub, undefined, root), { stateDir: join(app, '.cloudflare', 'state', 'v3'), tool: 'cf' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cf dev state: listAgents and readAgent read the real .cloudflare/state/v3 layout without writing beside it', () => {
+  const before = readdirSync(join(cfFixtureState, 'do', 'think-proto-ProtoAgent')).sort();
+  const result = listAgents(cfFixtureState);
+  assert.equal(result.total, 1, 'metadata.sqlite is skipped');
+  const agent = result.agents[0]!;
+  assert.deepEqual([agent.script, agent.className, agent.instanceName, agent.isThink, agent.error], ['think-proto', 'ProtoAgent', 'p1', true, null]);
+  assert.equal(agent.file.endsWith('19a61fa1971cdd95725f0d9733c3d7838cfc450bdfbfd3eabd99b3c5e9ae38db.sqlite'), true);
+  const snapshot = readAgent(agent.file);
+  assert.deepEqual(snapshot.missingTables, []);
+  assert.equal(snapshot.contextBlocks.items[0]!.content.text, 'User likes tea.');
+  assert.deepEqual(snapshot.messages.items.map((m) => [m.role, m.text.text]), [['user', 'I like tea'], ['assistant', 'Noted, you like tea.']]);
+  assert.equal(snapshot.messages.items[1]!.toolCalls[0]!.name, 'set_context');
+  assert.deepEqual(snapshot.scheduledJobs.items.map((job) => [job.id, job.schedule]), [['declared:think:hourlyDigest', 'every 1 hour']]);
+  assert.deepEqual(readdirSync(join(cfFixtureState, 'do', 'think-proto-ProtoAgent')).sort(), before, 'no -wal/-shm is created');
 });
 
 test('listAgents maps the hashed DO file back to script, class and instance name', () => {
@@ -254,6 +296,28 @@ test('listAgents skips class directories and database files that link outside th
     const linkedState = join(dir, 'linked-state');
     symlinkSync(outside, linkedState);
     assert.equal(listAgents(linkedState).total, 1, 'a state dir that is itself a link is resolved, then contained');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a WAL database without -shm is read from a copy in the given temp dir, which is removed even when the read throws', () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'think-copy-'));
+  const file = join(dir, 'a.sqlite');
+  const temp = join(dir, 'worker-temp');
+  mkdirSync(temp);
+  try {
+    walWithLog(file);
+    rmSync(`${file}-shm`, { force: true });
+    const seen = withReadOnlyDb(file, () => readdirSync(temp), { tempDir: temp });
+    assert.equal(seen.length, 1, 'the copy lives under the host temp dir');
+    assert.match(seen[0]!, /^think-db-/);
+    assert.deepEqual(readdirSync(temp), []);
+    assert.throws(() => withReadOnlyDb(file, () => { throw new Error('boom'); }, { tempDir: temp }), /boom/);
+    assert.deepEqual(readdirSync(temp), [], 'a failed read leaves no copy');
+    assert.equal(readAgent(file, {}, { tempDir: temp }).contextBlocks.items[0]?.content.text, 'User likes tea.');
+    assert.deepEqual(readdirSync(temp), []);
+    assert.equal(existsSync(`${file}-shm`), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

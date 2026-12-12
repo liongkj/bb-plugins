@@ -1,6 +1,6 @@
-import type { AgentListResult, AgentSnapshotResult, DoctorResult, TurnsResultOutput } from './contract.js';
+import type { AgentListResult, AgentSnapshotResult, DoctorResult, StateLookupOutput, TurnsResultOutput } from './contract.js';
 import { TOKEN_DASHBOARD_URL } from './cloudflare.js';
-import { CLOUDFLARE_MCP_SERVERS, CONNECT_COMMAND, mcpCommands, PERMISSION_ROWS, type ConnectionView } from './connection.js';
+import { CONNECT_COMMAND, PERMISSION_ROWS, type ConnectionView } from './connection.js';
 import type { DocsCheck } from './docs.js';
 import {
   asTurnsResultOutput,
@@ -48,11 +48,30 @@ export function bound(text: string, max = HUMAN_OUTPUT_MAX_CHARS, surface: Surfa
   return `${kept}\n[output truncated: showing ${kept.length} of ${text.length} characters; ${how}]\n`;
 }
 
-function noStateMessage(searched: string, surface: Surface, after: string): string {
-  const persistHint = surface.persistTo !== undefined
-    ? ''
-    : surface.kind === 'cli' ? ' (or pass --persist-to if wrangler dev uses one)' : ' (or pass persistTo if wrangler dev uses --persist-to)';
-  return `No local wrangler state under ${searched}.\nRun \`wrangler dev\`, ${after}, then try again${persistHint}.\n`;
+// cf is the default toolchain; Wrangler stays readable for existing projects without cloudflare.config.ts.
+const DEV_COMMAND = '`cf dev` (or `wrangler dev` in a legacy Wrangler project without cloudflare.config.ts)';
+const STATE_SOURCE = { cf: 'cf dev state', wrangler: 'legacy wrangler dev state', 'persist-to': '--persist-to state' } as const;
+
+function noStateMessage(lookup: StateLookupOutput, surface: Surface, after: string): string {
+  const dirs = (lookup.candidates?.map((candidate) => candidate.dir) ?? [lookup.searched]).join(' or ');
+  if (surface.persistTo !== undefined) {
+    return `No local dev state under ${dirs}.\nRun \`cf dev -- --persist-to <dir>\` (or \`wrangler dev --persist-to <dir>\` in a legacy Wrangler project) `
+      + `with that directory, ${after}, then try again.\n`;
+  }
+  const persistHint = surface.kind === 'cli' ? ' (or pass --persist-to if your dev server uses one)' : ' (or pass persistTo if your dev server uses --persist-to)';
+  return `No local dev state under ${dirs}.\nRun ${DEV_COMMAND} in the project, ${after}, then try again${persistHint}.\n`;
+}
+
+/** One line naming where the state came from, plus a pointer to legacy Wrangler state that cf state shadows. */
+function stateSourceLines(lookup: StateLookupOutput, surface: Surface): string[] {
+  const lines: string[] = [];
+  if (lookup.stateTool === 'wrangler') lines.push('Reading legacy Wrangler state (.wrangler/state); cf dev writes .cloudflare/state instead.');
+  const legacy = lookup.stateTool === 'cf' ? lookup.candidates?.find((candidate) => candidate.tool === 'wrangler' && candidate.found) : undefined;
+  if (legacy) {
+    const how = surface.kind === 'cli' ? `pass --persist-to ${shellArg(legacy.dir)}` : `set persistTo to ${legacy.dir}`;
+    lines.push(`Legacy Wrangler state also exists at ${legacy.dir}; to read it, ${how}.`);
+  }
+  return lines;
 }
 
 function plural(count: number, word: string): string {
@@ -98,8 +117,9 @@ export function formatDoctor(report: DoctorResult, maxFindings = 60, surface: Su
 }
 
 export function formatAgentList(list: AgentListResult, surface: Surface = CLI): string {
-  if (!list.stateDir) return noStateMessage(list.searched, surface, 'send the agent one message');
-  const lines = [`Agents in ${list.stateDir} (${list.total} total, newest first):`];
+  if (!list.stateDir) return noStateMessage(list, surface, 'send the agent one message');
+  const source = list.stateTool ? `${STATE_SOURCE[list.stateTool]}, ` : '';
+  const lines = [...stateSourceLines(list, surface), `Agents in ${list.stateDir} (${source}${list.total} total, newest first):`];
   for (const agent of list.agents) {
     const name = agent.instanceName ?? '(unnamed)';
     const kind = agent.error ? `unreadable: ${clip(agent.error, 160)}` : agent.isThink ? 'think' : 'agent';
@@ -180,14 +200,16 @@ export function formatAgent(snapshot: AgentSnapshotResult, surface: Surface = CL
 
 export function formatTurns(result: TurnsResultOutput, instance?: string, surface: Surface = CLI): string {
   const full = fullOutputHint(surface);
-  if (!result.stateDir) return noStateMessage(result.searched, surface, 'send the agent a message');
+  if (!result.stateDir) return noStateMessage(result, surface, 'send the agent a message');
   if (result.stores.length === 0) {
-    return `No trace store in ${result.stateDir}/observability yet: wrangler dev has not recorded a chat turn in this state directory.\n`
-      + 'Send the agent a message while `wrangler dev` runs and try again. Local turn traces need no wrangler config change; '
-      + 'if none appear, check that wrangler is recent (the local trace store is a newer Miniflare feature) and that the state directory'
-      + `${surface.persistTo !== undefined ? ` (--persist-to ${surface.persistTo})` : ''} is the one wrangler dev writes to.\n`;
+    return `No trace store in ${result.stateDir}/observability yet: the dev server has not recorded a chat turn in this state directory.\n`
+      + `Send the agent a message while ${DEV_COMMAND} runs and try again. `
+      + 'Under cf dev, local turn traces were observed with `worker.observability: { traces: { enabled: true } }` in '
+      + 'cloudflare.config.ts (not verified without it), so set that if none appear; legacy wrangler dev records them with no observability config. '
+      + 'Also check that cf (or wrangler) is recent (the local trace store is a newer Miniflare feature) and that the state directory'
+      + `${surface.persistTo !== undefined ? ` (--persist-to ${surface.persistTo})` : ''} is the one the dev server writes to.\n`;
   }
-  const lines = [`Turns${instance ? ` for ${instance}` : ''}: showing ${result.turns.length} of ${result.totalTurns}, oldest first`];
+  const lines = [...stateSourceLines(result, surface), `Turns${instance ? ` for ${instance}` : ''}: showing ${result.turns.length} of ${result.totalTurns}, oldest first`];
   for (const store of result.stores) {
     if (store.error) lines.push(`  store ${store.file}: ${clip(store.error, 300)}`);
     if (store.missingTables.length > 0) lines.push(`  store ${store.file}: missing tables ${store.missingTables.join(', ')}`);
@@ -254,33 +276,6 @@ export function formatConnectGuide(): string {
     "Prefer Cloudflare's official MCP servers with OAuth sign-in instead? Run `bb think connect --mcp`.",
     '',
   ].join('\n');
-}
-
-export function formatMcpGuide(): string {
-  const lines = [
-    "Cloudflare's official remote MCP servers (OAuth sign-in is handled by bb's MCP gateway).",
-    'The bb plugin SDK cannot add MCP connections or start a sign-in, so run these yourself:',
-    '',
-    '  # only if `bb mcp-gateway` is an unknown command (the MCP gateway is in early access):',
-    '  bb settings experiment mcpGateway true',
-    '',
-    ...mcpCommands().map((command) => `  ${command}`),
-    '',
-    'sign-in prints a URL (valid 10 minutes): open it and approve on Cloudflare. From inside a thread, `add`',
-    'asks for approval with a card, and the first tool call that needs sign-in shows a sign-in card.',
-    '',
-    'Servers:',
-  ];
-  for (const server of CLOUDFLARE_MCP_SERVERS) {
-    lines.push(`  ${server.url}${server.recommended ? '' : ' (optional)'}`, `      ${server.name}: ${server.covers}`, `      auth: ${server.auth}`);
-  }
-  lines.push(
-    '',
-    'Not added: observability.mcp.cloudflare.com and bindings.mcp.cloudflare.com are deprecated by Cloudflare',
-    'in favour of https://mcp.cloudflare.com/mcp.',
-    '',
-  );
-  return lines.join('\n');
 }
 
 const PROBE_LABEL: Record<Probe['state'], string> = { granted: 'yes', denied: 'NO (denied)', unavailable: 'unavailable', error: 'unknown' };

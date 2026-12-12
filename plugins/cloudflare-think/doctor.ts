@@ -53,19 +53,56 @@ const REMOVED_IMPORTS: Record<string, string> = {
   '@cloudflare/think/tools/workspace': 'Removed in 0.21.0. Workspace tools now come from `@cloudflare/computer` (`createAITools`).',
 };
 
-const THINK_CLI_FIX: Record<string, string> = {
-  init: 'Use `npx create-cloudflare@latest --template cloudflare/agents-starter`, or configure a Think Worker manually.',
-  types: 'Use `wrangler types`.',
-  studio: 'No direct replacement since 0.16.0.',
-  state: 'No direct replacement since 0.16.0.',
-  inspect: 'No direct replacement since 0.16.0.',
-  dev: 'Use `wrangler dev` (or `vite dev` with `@cloudflare/vite-plugin`).',
-  build: 'Use `wrangler deploy --dry-run` or your Vite build.',
+// Which CLI drives dev/build/deploy: cf reads only cloudflare.config.ts; a project with a Wrangler
+// config and no cloudflare.config.ts keeps Wrangler until the user runs `cf migrate`.
+type ProjectCli = 'cf' | 'wrangler';
+
+// Command names checked against `cf --help` / `cf cli search` (cf 1.1.0) and developers.cloudflare.com/cf.
+const BROWSER_TOOL_FIX = 'Use browserTool from "agents/browser/ai-sdk".';
+// Whole modules whose exports are all deprecated (agents 0.36.0 / @cloudflare/computer 0.10.0 type tags).
+const DEPRECATED_IMPORTS: Record<string, { message: string; fix: string }> = {
+  '@cloudflare/think/tools/browser': { message: 'it wraps createBrowserTools / createBrowserRuntime from agents and re-exports the Quick Action helpers, all deprecated since agents 0.31.0.', fix: BROWSER_TOOL_FIX },
+  'agents/browser/ai': { message: 'createBrowserTools, createBrowserRuntime and the Quick Action helpers are deprecated since agents 0.31.0.', fix: BROWSER_TOOL_FIX },
+  '@cloudflare/computer/backends/container-legacy': { message: 'LegacyContainerBackend and withLegacyWorkspaceContainer are deprecated.', fix: 'Use ContainerBackend and withWorkspaceContainer from "@cloudflare/computer/backends/container".' },
+};
+
+const THINK_CLI_FIX: Record<ProjectCli, Record<string, string>> = {
+  cf: {
+    init: 'Run `cf init <dir>` (or `cf init .` in an existing project), then `npm install @cloudflare/think agents ai zod @cloudflare/computer` and export a Think class from the Worker entry.',
+    types: 'Use `cf workers types` (writes .cloudflare/types/index.d.ts).',
+    studio: 'No direct replacement since 0.16.0; `cf dev` serves Local Explorer at /cdn-cgi/local/explorer.',
+    state: 'No direct replacement since 0.16.0; use `bb think state` on the project.',
+    inspect: 'No direct replacement since 0.16.0; use `bb think state` / `bb think trace` on the project.',
+    dev: 'Use `cf dev`.',
+    build: 'Use `cf build` (or `cf deploy --dry-run`).',
+  },
+  wrangler: {
+    init: 'Run `cf init <dir>` for a new project; in this Wrangler project, configure the Think Worker in the existing Wrangler config.',
+    types: 'Use `wrangler types` (this is a Wrangler project; after `cf migrate` use `cf workers types`).',
+    studio: 'No direct replacement since 0.16.0.',
+    state: 'No direct replacement since 0.16.0; use `bb think state` on the project.',
+    inspect: 'No direct replacement since 0.16.0; use `bb think state` / `bb think trace` on the project.',
+    dev: 'Use `wrangler dev` (this is a Wrangler project; after `cf migrate` use `cf dev`).',
+    build: 'Use `wrangler deploy --dry-run` (this is a Wrangler project; after `cf migrate` use `cf build`).',
+  },
+};
+
+// Wrangler subcommands that have a cf equivalent; scripts running them ignore cloudflare.config.ts.
+const WRANGLER_TO_CF: Record<string, string> = {
+  dev: 'cf dev',
+  deploy: 'cf deploy',
+  types: 'cf workers types',
+  build: 'cf build',
+  'versions upload': 'cf workers versions create',
+  tail: 'cf observability tail --worker <name>',
 };
 
 const SOURCE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const MAX_MESSAGE = 600;
-const SUB_AGENT_CALLS = ['subAgent', 'listSubAgents', 'runAgentTool', 'agentTool', 'parentAgent', 'deleteSubAgent', 'abortSubAgent', 'getSubAgentByName'];
+// Calls that reach a child agent without a top-level Durable Object binding. subAgent / listSubAgents /
+// hasSubAgent / deleteSubAgent / abortSubAgent are deprecated aliases of this.dynamicAgents.* (agents 0.23.0).
+const SUB_AGENT_CALLS = ['subAgent', 'listSubAgents', 'hasSubAgent', 'runAgentTool', 'agentTool', 'parentAgent', 'deleteSubAgent', 'abortSubAgent', 'getSubAgentByName'];
+const SUB_AGENT_CALL_RE = `(?:\\b(?:${SUB_AGENT_CALLS.join('|')})|\\bdynamicAgents\\s*\\.\\s*(?:get|has|abort|delete))`;
 
 // ---------- small utilities ----------
 
@@ -481,6 +518,213 @@ function migratedClasses(migrations: Migration[]): Map<string, StorageKind> {
   return kinds;
 }
 
+// ---------- cloudflare.config.ts (read as text at the boundary; never executed) ----------
+
+export const CF_CONFIG_FILE = 'cloudflare.config.ts';
+const DYNAMIC = Symbol('dynamic');
+type Dyn = typeof DYNAMIC;
+type CfState = 'created' | 'deleted' | 'renamed' | 'transferred' | 'expecting-transfer' | 'unknown';
+type CfExport = { name: string; state: CfState; storage?: 'sqlite' | 'legacy-kv' | 'unknown'; offset: number };
+type CfEnvBinding = { name: string; kind: string; exportName?: string | Dyn; worker?: string | Dyn; offset: number };
+export type CfConfig = {
+  file: string;
+  text: string;
+  /** False when no `worker: { ... }` / `defineWorker({ ... })` object literal was found. */
+  parsed: boolean;
+  importsCfConfig: boolean;
+  name?: string | Dyn;
+  entrypoint?: string | Dyn;
+  compatibilityDate?: string | Dyn;
+  compatibilityFlags?: string[] | Dyn;
+  env: CfEnvBinding[];
+  envDynamic: boolean;
+  exports: CfExport[];
+  exportsDynamic: boolean;
+  tracesEnabled?: boolean | Dyn;
+};
+
+type Prop = { key: string; offset: number; valueStart: number; valueEnd: number } | { key: null; offset: number };
+
+// Top-level properties of the object literal whose `{` is at `open`. Spreads, computed keys and
+// methods come back with key null so callers can treat the object as dynamic.
+function objectProps(code: string, open: number): Prop[] {
+  const close = matchBrace(code, open);
+  const props: Prop[] = [];
+  let depth = 0;
+  let segStart = open + 1;
+  const flush = (end: number): void => {
+    const seg = code.slice(segStart, end);
+    if (!seg.trim()) return;
+    const lead = seg.length - seg.trimStart().length;
+    const at = segStart + lead;
+    const m = /^(?:(["'])([^"'\n]*)\1|([A-Za-z_$][\w$]*))\s*(:)?/.exec(seg.slice(lead));
+    const key = m ? (m[2] ?? m[3]) as string : null;
+    if (m && m[4] && key !== null) props.push({ key, offset: at, valueStart: at + m[0].length, valueEnd: end });
+    else if (m && m[3] && /^\s*$/.test(seg.slice(lead + m[0].length))) props.push({ key: m[3], offset: at, valueStart: at, valueEnd: end });
+    else props.push({ key: null, offset: at });
+  };
+  for (let i = open + 1; i < close; i++) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipString(code, i) - 1; continue; }
+    if (ch === '{' || ch === '[' || ch === '(') depth++;
+    else if (ch === '}' || ch === ']' || ch === ')') depth--;
+    else if (ch === ',' && depth === 0) { flush(i); segStart = i + 1; }
+  }
+  flush(close);
+  return props;
+}
+
+type CfValue =
+  | { kind: 'string'; value: string }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'object'; open: number }
+  | { kind: 'array'; open: number; close: number }
+  | { kind: 'call'; callee: string; argOpen?: number }
+  | { kind: 'dynamic' };
+
+function cfValue(code: string, start: number, end: number): CfValue {
+  const raw = code.slice(start, end);
+  const lead = raw.length - raw.trimStart().length;
+  const text = raw.trim().replace(/\s+(?:as\s+const|satisfies\s+[\w$.<>]+)$/, '');
+  const at = start + lead;
+  const str = /^(["'`])([^"'`\\\n]*)\1$/.exec(text);
+  if (str && !(str[1] === '`' && str[2]!.includes('${'))) return { kind: 'string', value: str[2] as string };
+  if (text === 'true' || text === 'false') return { kind: 'boolean', value: text === 'true' };
+  if (text.startsWith('{') && matchBrace(code, at) === at + text.length - 1) return { kind: 'object', open: at };
+  if (text.startsWith('[') && text.endsWith(']')) return { kind: 'array', open: at, close: at + text.length - 1 };
+  const call = /^([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(\s*(\{)?/.exec(text);
+  if (call && text.endsWith(')')) {
+    const callee = (call[1] as string).replace(/\s+/g, '');
+    return call[2] ? { kind: 'call', callee, argOpen: at + call[0].length - 1 } : { kind: 'call', callee };
+  }
+  return { kind: 'dynamic' };
+}
+
+function propsOf(code: string, open: number): { map: Map<string, Extract<Prop, { key: string }>>; dynamic: boolean } {
+  const map = new Map<string, Extract<Prop, { key: string }>>();
+  let dynamic = false;
+  for (const p of objectProps(code, open)) {
+    if (p.key === null) dynamic = true;
+    else map.set(p.key, p);
+  }
+  return { map, dynamic };
+}
+
+function literalString(code: string, prop: Extract<Prop, { key: string }> | undefined): string | Dyn | undefined {
+  if (!prop) return undefined;
+  const value = cfValue(code, prop.valueStart, prop.valueEnd);
+  return value.kind === 'string' ? value.value : DYNAMIC;
+}
+
+export function parseCfConfig(file: string, text: string): CfConfig {
+  const code = maskComments(text);
+  const src = parseSource(file, text);
+  const local = (name: string): string => [...src.bindings].find(([, b]) => b.module === 'cf/config' && b.imported === name)?.[0] ?? name;
+  const bindingsNs = local('bindings');
+  const exportsNs = local('exports');
+  const base: CfConfig = { file, text, parsed: false, importsCfConfig: src.imports.some(i => i.module === 'cf/config'), env: [], envDynamic: false, exports: [], exportsDynamic: false };
+  const workerAt = /\bworker\s*:\s*(?:defineWorker\s*\(\s*)?\{/.exec(code) ?? /\bdefineWorker\s*\(\s*\{/.exec(code);
+  if (!workerAt) return base;
+  const open = (workerAt.index ?? 0) + workerAt[0].length - 1;
+  const { map: worker } = propsOf(code, open);
+  const cfg: CfConfig = { ...base, parsed: true };
+  const name = literalString(code, worker.get('name'));
+  if (name !== undefined) cfg.name = name;
+  const entry = worker.get('entrypoint');
+  if (entry) {
+    const value = cfValue(code, entry.valueStart, entry.valueEnd);
+    const ident = code.slice(entry.valueStart, entry.valueEnd).trim();
+    const imported = src.bindings.get(ident);
+    cfg.entrypoint = value.kind === 'string' ? value.value : imported && imported.module.startsWith('.') ? imported.module : DYNAMIC;
+  }
+  const date = literalString(code, worker.get('compatibilityDate'));
+  if (date !== undefined) cfg.compatibilityDate = date;
+  const flags = worker.get('compatibilityFlags');
+  if (flags) {
+    const value = cfValue(code, flags.valueStart, flags.valueEnd);
+    if (value.kind !== 'array') cfg.compatibilityFlags = DYNAMIC;
+    else {
+      const items = code.slice(value.open + 1, value.close).split(',').map(s => s.trim()).filter(Boolean);
+      const strings = items.map(s => /^(["'`])([^"'`\\\n]*)\1$/.exec(s)?.[2]);
+      cfg.compatibilityFlags = strings.every((s): s is string => s !== undefined) ? strings : DYNAMIC;
+    }
+  }
+  const env = worker.get('env');
+  if (env) {
+    const value = cfValue(code, env.valueStart, env.valueEnd);
+    if (value.kind !== 'object') cfg.envDynamic = true;
+    else {
+      const { map, dynamic } = propsOf(code, value.open);
+      cfg.envDynamic = dynamic;
+      for (const [key, p] of map) {
+        const v = cfValue(code, p.valueStart, p.valueEnd);
+        const method = v.kind === 'call' && v.callee.startsWith(`${bindingsNs}.`) ? v.callee.slice(bindingsNs.length + 1) : v.kind === 'string' || v.kind === 'boolean' ? 'value' : 'unknown';
+        const binding: CfEnvBinding = { name: key, kind: method, offset: p.offset };
+        if (method === 'durableObject') {
+          if (v.kind === 'call' && v.argOpen !== undefined) {
+            const { map: args, dynamic } = propsOf(code, v.argOpen);
+            binding.exportName = literalString(code, args.get('exportName')) ?? DYNAMIC;
+            // A missing worker is reported (cf requires it) unless a spread could supply it.
+            const worker = literalString(code, args.get('worker'));
+            if (worker !== undefined || dynamic) binding.worker = worker ?? DYNAMIC;
+          } else {
+            binding.exportName = DYNAMIC;
+            binding.worker = DYNAMIC;
+          }
+        }
+        if (method === 'unknown') cfg.envDynamic = true;
+        cfg.env.push(binding);
+      }
+    }
+  }
+  const exps = worker.get('exports');
+  if (exps) {
+    const value = cfValue(code, exps.valueStart, exps.valueEnd);
+    if (value.kind !== 'object') cfg.exportsDynamic = true;
+    else {
+      const { map, dynamic } = propsOf(code, value.open);
+      cfg.exportsDynamic = dynamic;
+      for (const [key, p] of map) {
+        const v = cfValue(code, p.valueStart, p.valueEnd);
+        if (v.kind === 'call' && v.callee !== `${exportsNs}.durableObject`) continue;
+        // Plain-object form: `{ type: "durable-object", storage: "sqlite" }`. Other types are not DOs.
+        const type = v.kind === 'object' ? literalString(code, propsOf(code, v.open).map.get('type')) : undefined;
+        if (typeof type === 'string' && type !== 'durable-object') continue;
+        const entry: CfExport = { name: key, state: 'unknown', offset: p.offset };
+        const argOpen = v.kind === 'call' ? v.argOpen : v.kind === 'object' && type === 'durable-object' ? v.open : undefined;
+        if (argOpen !== undefined) {
+          const args = propsOf(code, argOpen);
+          const state = literalString(code, args.map.get('state'));
+          const storage = literalString(code, args.map.get('storage'));
+          entry.state = state === undefined ? 'created'
+            : typeof state === 'string' && ['created', 'deleted', 'renamed', 'transferred', 'expecting-transfer'].includes(state) ? state as CfState : 'unknown';
+          if (args.dynamic && state === undefined) entry.state = 'unknown';
+          entry.storage = storage === 'sqlite' || storage === 'legacy-kv' ? storage : storage === undefined && !args.dynamic ? undefined : 'unknown';
+        }
+        cfg.exports.push(entry);
+      }
+    }
+  }
+  const obs = worker.get('observability');
+  if (obs) {
+    const value = cfValue(code, obs.valueStart, obs.valueEnd);
+    if (value.kind !== 'object') cfg.tracesEnabled = DYNAMIC;
+    else {
+      const { map, dynamic } = propsOf(code, value.open);
+      const traces = map.get('traces');
+      const tv = traces ? cfValue(code, traces.valueStart, traces.valueEnd) : null;
+      if (tv?.kind === 'object') {
+        const inner = propsOf(code, tv.open);
+        const enabled = inner.map.get('enabled');
+        const ev = enabled ? cfValue(code, enabled.valueStart, enabled.valueEnd) : null;
+        if (ev?.kind === 'boolean') cfg.tracesEnabled = ev.value;
+        else if (ev || inner.dynamic) cfg.tracesEnabled = DYNAMIC;
+      } else if (tv || dynamic) cfg.tracesEnabled = DYNAMIC;
+    }
+  }
+  return cfg;
+}
+
 // ---------- source scanning ----------
 
 export function maskComments(src: string): string {
@@ -823,7 +1067,7 @@ async function safeList(ctx: Ctx, dir: string, limit: number): Promise<string[]>
   }
 }
 
-type Pkg = { text: string; deps: Record<string, string>; scripts: Record<string, string> };
+type Pkg = { text: string; deps: Record<string, string>; scripts: Record<string, string>; type?: string };
 
 async function installedPackage(ctx: Ctx, name: string): Promise<Record<string, unknown> | null> {
   const text = await safeRead(ctx, `node_modules/${name}/package.json`);
@@ -849,18 +1093,18 @@ function resolvedVersion(ctx: Ctx, name: string, pkg: Pkg, installed: Record<str
   return { version: minVersion(declared), source: 'declared', spec: declared };
 }
 
-async function checkPackages(ctx: Ctx, pkg: Pkg, kind: ProjectKind, imports: Set<string>): Promise<void> {
+async function checkPackages(ctx: Ctx, pkg: Pkg, kind: ProjectKind, imports: Set<string>, cli: ProjectCli): Promise<void> {
   for (const [script, command] of Object.entries(pkg.scripts)) {
     const m = /(?:^|[\s;&|])(?:npx\s+|pnpm\s+(?:exec\s+)?|bunx\s+)?think\s+(init|types|studio|state|inspect|dev|build)\b/.exec(command);
     if (!m) continue;
     add(ctx, {
       id: 'package.think-cli-removed', severity: 'error', file: 'package.json', line: lineOf(pkg.text, `"${script}"`),
       message: `Script "${script}" runs \`think ${m[1]}\`; the think CLI was removed in @cloudflare/think 0.16.0.`,
-      fix: THINK_CLI_FIX[m[1] as string],
+      fix: THINK_CLI_FIX[cli][m[1] as string],
     });
   }
   if ('create-think' in pkg.deps) {
-    add(ctx, { id: 'package.think-cli-removed', severity: 'error', file: 'package.json', line: lineOf(pkg.text, '"create-think"'), message: '`create-think` was removed in @cloudflare/think 0.16.0.', fix: THINK_CLI_FIX.init });
+    add(ctx, { id: 'package.think-cli-removed', severity: 'error', file: 'package.json', line: lineOf(pkg.text, '"create-think"'), message: '`create-think` was removed in @cloudflare/think 0.16.0.', fix: THINK_CLI_FIX[cli].init });
   }
   if (kind !== 'think') return;
 
@@ -958,7 +1202,12 @@ async function checkAiSdkMajors(ctx: Ctx, pkg: Pkg, ai: Resolved | undefined): P
 
 type WranglerLoad = { config: WranglerConfig | null };
 
-async function loadWrangler(ctx: Ctx): Promise<WranglerLoad> {
+async function loadCf(ctx: Ctx): Promise<CfConfig | null> {
+  const text = await safeRead(ctx, CF_CONFIG_FILE);
+  return text === null ? null : parseCfConfig(CF_CONFIG_FILE, text);
+}
+
+async function loadWrangler(ctx: Ctx, cf: CfConfig | null): Promise<WranglerLoad> {
   const names = ['wrangler.json', 'wrangler.jsonc', 'wrangler.toml'];
   const present: Array<{ name: string; text: string }> = [];
   for (const name of names) {
@@ -967,6 +1216,14 @@ async function loadWrangler(ctx: Ctx): Promise<WranglerLoad> {
   }
   const chosen = present[0];
   if (!chosen) return { config: null };
+  if (cf) {
+    add(ctx, {
+      id: 'cf.wrangler-ignored', severity: 'warn', file: chosen.name,
+      message: `${present.map(p => p.name).join(', ')} sits next to ${CF_CONFIG_FILE}. \`cf dev\`, \`cf build\` and \`cf deploy\` read only ${CF_CONFIG_FILE}, so cf ignores ${present.length > 1 ? 'them' : 'it'} and the doctor checked only ${CF_CONFIG_FILE}. Wrangler, in turn, never reads ${CF_CONFIG_FILE}.`,
+      fix: `Run project commands through cf. Delete ${chosen.name} once no script runs Wrangler; until then keep it in sync by hand.`,
+    });
+    return { config: null };
+  }
   if (present.length > 1) {
     add(ctx, { id: 'wrangler.multiple', severity: 'warn', file: chosen.name, message: `Found ${present.map(p => p.name).join(', ')}; Wrangler uses ${chosen.name} (lookup order wrangler.json, wrangler.jsonc, wrangler.toml), so only it was checked.`, fix: 'Keep one Wrangler config file.' });
   }
@@ -980,7 +1237,7 @@ async function loadWrangler(ctx: Ctx): Promise<WranglerLoad> {
       message: toml
         ? `Cannot parse ${chosen.name} with the minimal TOML reader (${error instanceof Error ? error.message : String(error)}); Wrangler checks skipped.`
         : `${chosen.name} is not valid JSONC: ${error instanceof Error ? error.message : String(error)}`,
-      ...(toml ? { fix: 'Convert to wrangler.jsonc for full checks.' } : {}),
+      ...(toml ? { fix: `For full checks, move the project to cf when you are ready: \`cf migrate --dry-run\`, then \`cf migrate\` writes ${CF_CONFIG_FILE}.` } : {}),
     });
     return { config: null };
   }
@@ -1006,10 +1263,8 @@ function checkWrangler(ctx: Ctx, cfg: WranglerConfig, agents: AgentClass[], inde
       add(ctx, { id: 'wrangler.do.non-sqlite-migration', severity: 'error', file, line: lineOf(cfg.text, `"${a.exportName}"`), message: `${label} is created by a "new_classes" migration (key-value storage). Agents store state in SQLite and need "new_sqlite_classes".`, fix: 'A class cannot switch storage backends in place: for an undeployed class, change new_classes to new_sqlite_classes; otherwise add a new SQLite-backed class and migrate data.' });
     }
     if (!bound.has(a.exportName)) {
-      const subAgentRef = new RegExp(`\\b(?:${SUB_AGENT_CALLS.join('|')})\\s*\\((?:[^(),]*,\\s*)*${a.decl.name}\\b`);
-      const referenced = [...index.files.values()].some(f => subAgentRef.test(f.code));
-      if (!referenced) {
-        add(ctx, { id: 'wrangler.do.binding-missing', severity: 'warn', file: a.decl.file, line, message: `${label} has no durable_objects binding in ${file}; it is unreachable as a top-level agent (sub-agents/facets do not need one).`, fix: `Add { "name": "${a.exportName}", "class_name": "${a.exportName}" } to durable_objects.bindings.` });
+      if (!isSubAgent(index, a)) {
+        add(ctx, { id: 'wrangler.do.binding-missing', severity: 'warn', file: a.decl.file, line, message: `${label} has no durable_objects binding in ${file}; it is unreachable as a top-level agent (children reached through this.dynamicAgents.get() do not need one).`, fix: `Add { "name": "${a.exportName}", "class_name": "${a.exportName}" } to durable_objects.bindings.` });
       }
       continue;
     }
@@ -1028,7 +1283,102 @@ function checkWrangler(ctx: Ctx, cfg: WranglerConfig, agents: AgentClass[], inde
   }
 }
 
-function checkClassSource(ctx: Ctx, cfg: WranglerConfig | null, agents: AgentClass[], index: ClassIndex): void {
+function isSubAgent(index: ClassIndex, a: AgentClass): boolean {
+  const ref = new RegExp(`${SUB_AGENT_CALL_RE}\\s*(?:<[^>()]*>)?\\s*\\((?:[^(),]*,\\s*)*${a.decl.name}\\b`);
+  return [...index.files.values()].some(f => ref.test(f.code));
+}
+
+const LIVE_STATES: ReadonlySet<CfState> = new Set(['created', 'expecting-transfer', 'unknown']);
+
+function checkCf(ctx: Ctx, cfg: CfConfig, agents: AgentClass[], index: ClassIndex, exportedNames: Set<string>, exportsComplete: boolean): void {
+  const file = cfg.file;
+  if (!cfg.parsed) {
+    add(ctx, { id: 'cf.config.unparsed', severity: 'info', file, message: `${file} has no \`worker: { ... }\` or \`defineWorker({ ... })\` object literal the doctor can read (it reads the file as text and never runs it), so cf config checks were skipped.`, fix: '`cf workers types` and `cf dev` load the real config; write the Worker as an object literal for doctor checks.' });
+    return;
+  }
+  const at = (offset: number): number => lineAt(cfg.text, offset);
+  const dynamic: string[] = [];
+  const workerName = cfg.name;
+  if (workerName === undefined) {
+    add(ctx, { id: 'cf.worker-name.missing', severity: 'error', file, message: 'worker.name is not set; a Worker requires name and compatibilityDate.', fix: 'Add name: "<worker-name>" to worker.' });
+  } else if (workerName === DYNAMIC) dynamic.push('name');
+  if (cfg.entrypoint === undefined) {
+    add(ctx, { id: 'cf.entrypoint.missing', severity: 'error', file, message: 'worker.entrypoint is not set. Only an assets-only Worker may omit it; a Think Worker runs code.', fix: 'Add entrypoint: "src/server.ts" to worker (or import it with `with { type: "cf-worker" }` for inferred types).' });
+  } else if (cfg.entrypoint === DYNAMIC) dynamic.push('entrypoint');
+  if (cfg.compatibilityDate === undefined) {
+    add(ctx, { id: 'cf.compatibility-date.missing', severity: 'error', file, message: 'worker.compatibilityDate is not set.', fix: 'Add compatibilityDate: "<today, YYYY-MM-DD>" to worker.' });
+  } else if (cfg.compatibilityDate === DYNAMIC) dynamic.push('compatibilityDate');
+  if (cfg.compatibilityFlags === DYNAMIC) dynamic.push('compatibilityFlags');
+  else if (!(cfg.compatibilityFlags ?? []).some(f => f === 'nodejs_compat' || f === 'nodejs_compat_v2')) {
+    add(ctx, { id: 'cf.nodejs-compat.missing', severity: 'error', file, line: lineOf(cfg.text, 'compatibilityFlags'), message: 'worker.compatibilityFlags does not include "nodejs_compat"; the Agents SDK and Think need Node.js APIs.', fix: 'Add compatibilityFlags: ["nodejs_compat"] to worker.' });
+  }
+  if (cfg.envDynamic) dynamic.push('env');
+  if (cfg.exportsDynamic) dynamic.push('exports');
+
+  const exportsByName = new Map(cfg.exports.map(e => [e.name, e]));
+  const isLocal = (b: CfEnvBinding): boolean => b.worker === undefined || b.worker === DYNAMIC || workerName === DYNAMIC || workerName === undefined || b.worker === workerName;
+  const doBindings = cfg.env.filter(b => b.kind === 'durableObject');
+  for (const b of doBindings) {
+    if (b.worker !== undefined) continue;
+    add(ctx, { id: 'cf.do.binding-worker-missing', severity: 'error', file, line: at(b.offset), message: `worker.env binding "${b.name}" calls bindings.durableObject() without worker; cf requires both worker and exportName.`, fix: `Use bindings.durableObject({ worker: "${typeof workerName === 'string' ? workerName : '<worker-name>'}", exportName: ${typeof b.exportName === 'string' ? `"${b.exportName}"` : '...'} }).` });
+  }
+  const boundClasses = new Set(doBindings.filter(isLocal).map(b => b.exportName).filter((n): n is string => typeof n === 'string'));
+  const bindingUnknown = cfg.envDynamic || doBindings.some(b => b.exportName === DYNAMIC);
+  const nameHint = typeof workerName === 'string' ? workerName : '<worker-name>';
+  const exportsKey = /\bexports\s*:/.exec(maskStrings(maskComments(cfg.text)));
+  const exportsLine = exportsKey ? at(exportsKey.index) : undefined;
+  for (const a of agents) {
+    const label = `${a.kind === 'think' ? 'Think' : 'Agent'} class ${a.exportName}`;
+    const line = lineAt(index.files.get(a.decl.file)?.text ?? '', a.decl.offset);
+    const exp = exportsByName.get(a.exportName);
+    if (exp?.storage === 'legacy-kv') {
+      add(ctx, { id: 'cf.do.legacy-kv-storage', severity: 'error', file, line: at(exp.offset), message: `${label} is declared with exports.durableObject({ storage: "legacy-kv" }). Agents store state in SQLite and need storage: "sqlite".`, fix: 'A class cannot switch storage backends in place: for an undeployed class, change storage to "sqlite"; otherwise add a new SQLite-backed class and migrate data.' });
+    }
+    if (!boundClasses.has(a.exportName)) {
+      if (!bindingUnknown && !isSubAgent(index, a)) {
+        add(ctx, { id: 'cf.do.binding-missing', severity: 'warn', file: a.decl.file, line, message: `${label} has no bindings.durableObject() entry in worker.env of ${file}. routeAgentRequest() finds agents by scanning env for Durable Object namespaces, so a class reachable only through ctx.exports is not routable as a top-level agent (children reached through this.dynamicAgents.get() do not need one).`, fix: `Add ${a.exportName}: bindings.durableObject({ worker: "${nameHint}", exportName: "${a.exportName}" }) to worker.env, and keep it even if \`cf migrate\` suggests ctx.exports.` });
+      }
+      continue;
+    }
+    if (!cfg.exportsDynamic && (!exp || !LIVE_STATES.has(exp.state))) {
+      add(ctx, { id: 'cf.do.export-missing', severity: 'error', file, line: exp ? at(exp.offset) : exportsLine, message: `${label} is bound in worker.env, but worker.exports has no live entry for it${exp ? ` (its entry has state "${exp.state}")` : ''}. worker.exports replaces Wrangler's migrations list and creates the Durable Object namespace.`, fix: `Add ${a.exportName}: exports.durableObject({ storage: "sqlite" }) to worker.exports; lifecycle changes ship with \`cf deploy\`, not a version upload.` });
+    }
+  }
+  if (exportsComplete && !cfg.envDynamic) {
+    const reported = new Set<string>();
+    for (const b of doBindings) {
+      if ((b.worker !== undefined && b.worker !== workerName) || typeof b.exportName !== 'string' || exportedNames.has(b.exportName) || reported.has(b.exportName)) continue;
+      reported.add(b.exportName);
+      add(ctx, { id: 'cf.do.unknown-class', severity: 'error', file, line: at(b.offset), message: `worker.env binding "${b.name}" names class ${b.exportName} of this Worker, which no scanned source file exports.`, fix: `Export ${b.exportName} from the Worker entry, or fix exportName.` });
+    }
+    for (const e of cfg.exports) {
+      if (e.state !== 'created' || exportedNames.has(e.name) || reported.has(e.name)) continue;
+      reported.add(e.name);
+      add(ctx, { id: 'cf.do.unknown-class', severity: 'error', file, line: at(e.offset), message: `worker.exports declares a live Durable Object class ${e.name}, which no scanned source file exports.`, fix: `Export ${e.name} from the Worker entry, or retire it with exports.durableObject({ state: "deleted" }) (or state "renamed" with renamedTo).` });
+    }
+  }
+  if (cfg.tracesEnabled === DYNAMIC) dynamic.push('observability');
+  else if (cfg.tracesEnabled !== true) {
+    add(ctx, { id: 'cf.observability.traces', severity: 'info', file, message: cfg.tracesEnabled === false ? 'worker.observability.traces.enabled is false; Think turn traces will not appear in the dashboard Agents view.' : 'worker.observability.traces is not enabled; Think emits chat_turn / execute_tool spans that show up in the dashboard Agents view when tracing is on.', fix: 'Add observability: { logs: { enabled: true }, traces: { enabled: true } } to worker (logs feed `cf observability tail`).' });
+  }
+  if (dynamic.length) {
+    add(ctx, { id: 'cf.config.dynamic', severity: 'info', file, message: `${file} computes ${dynamic.join(', ')} (not a literal the doctor can read without running the file); checks that depend on ${dynamic.length > 1 ? 'them' : 'it'} were skipped.`, fix: 'Run `cf workers types` or `cf dev` to validate the evaluated config.' });
+  }
+}
+
+// What the AI / Agent Memory checks need from either config format.
+type ConfigView = { cli: ProjectCli; file: string; aiNames: string[]; aiUnknown: boolean; memory: string[]; memoryUnknown: boolean };
+
+function configView(cf: CfConfig | null, wrangler: WranglerConfig | null): ConfigView | null {
+  if (cf) {
+    const unknown = !cf.parsed || cf.envDynamic;
+    return { cli: 'cf', file: cf.file, aiNames: cf.env.filter(b => b.kind === 'ai').map(b => b.name), aiUnknown: unknown, memory: cf.env.filter(b => b.kind === 'agentMemory').map(b => b.name), memoryUnknown: unknown };
+  }
+  if (wrangler) return { cli: 'wrangler', file: wrangler.file, aiNames: wrangler.aiBinding ? [wrangler.aiBinding] : [], aiUnknown: false, memory: wrangler.agentMemoryBindings, memoryUnknown: false };
+  return null;
+}
+
+function checkClassSource(ctx: Ctx, cfg: ConfigView | null, agents: AgentClass[], index: ClassIndex): void {
   const needsAi: string[] = [];
   for (const a of agents) {
     const src = index.files.get(a.decl.file);
@@ -1047,11 +1397,15 @@ function checkClassSource(ctx: Ctx, cfg: WranglerConfig | null, agents: AgentCla
     if (model && !findMethod(index, a.chain, 'getAIBinding')) needsAi.push(`${a.exportName} ("${model}")`);
     checkSchedules(ctx, a, index);
   }
-  if (!cfg || needsAi.length === 0 || cfg.aiBinding === 'AI') return;
+  if (!cfg || needsAi.length === 0 || cfg.aiUnknown || cfg.aiNames.includes('AI')) return;
+  const other = cfg.aiNames[0];
+  const cf = cfg.cli === 'cf';
   add(ctx, {
-    id: 'wrangler.ai.missing', severity: 'error', file: cfg.file,
-    message: `getModel() returns a model id string in ${clip(needsAi.join(', '), 200)}; Think resolves string ids through the Workers AI binding env.AI, but ${cfg.aiBinding ? `the ai binding is named "${cfg.aiBinding}"` : `${cfg.file} has no "ai" binding`}.`,
-    fix: cfg.aiBinding ? 'Rename the binding to "AI" or override getAIBinding() to return it.' : 'Add "ai": { "binding": "AI" }.',
+    id: `${cfg.cli}.ai.missing`, severity: 'error', file: cfg.file,
+    message: `getModel() returns a model id string in ${clip(needsAi.join(', '), 200)}; Think resolves string ids through the Workers AI binding env.AI, but ${other ? `the ai binding is named "${other}"` : cf ? `worker.env in ${cfg.file} has no bindings.ai() entry` : `${cfg.file} has no "ai" binding`}.`,
+    fix: other
+      ? `Rename the binding to "AI" or override getAIBinding() to return it.`
+      : cf ? 'Add AI: bindings.ai() to worker.env. Workers AI always runs remotely, so `cf dev` needs a signed-in cf (`cf auth login`).' : 'Add "ai": { "binding": "AI" }.',
   });
 }
 
@@ -1158,6 +1512,146 @@ function checkSchedules(ctx: Ctx, a: AgentClass, index: ClassIndex): void {
   }
 }
 
+// ---------- deprecated APIs (each tag checked in the installed .d.ts of the pinned versions) ----------
+
+type DeprecatedCall = { re: RegExp; what: string; fix: string; module?: string };
+
+const DYNAMIC_AGENTS: Record<string, string> = { subAgent: 'get', abortSubAgent: 'abort', deleteSubAgent: 'delete', hasSubAgent: 'has', listSubAgents: 'list' };
+const GENERIC = '(?:<[^>()]*>)?';
+const CALL = `\\s*(?:\\?\\.)?\\s*${GENERIC}\\s*\\(`;
+
+const DEPRECATED_CALLS: DeprecatedCall[] = [
+  ...Object.entries(DYNAMIC_AGENTS).map(([old, now]) => ({
+    re: new RegExp(`\\.\\s*${old}${CALL}`), what: `${old}() is deprecated (agents 0.23.0)`, fix: `Use this.dynamicAgents.${now}(${now === 'list' ? 'Cls' : 'Cls, name'}).`,
+  })),
+  { re: new RegExp(`\\.\\s*getSchedules${CALL}`), what: 'getSchedules() is deprecated', fix: 'Use this.listSchedules(criteria).' },
+  { re: new RegExp(`\\.\\s*getSchedule${CALL}`), what: 'getSchedule(id) is deprecated', fix: 'Use this.getScheduleById(id).' },
+  { re: new RegExp(`\\.\\s*unstable_getAITools${CALL}`), what: 'unstable_getAITools() was renamed', fix: 'Use getAITools().' },
+  {
+    re: new RegExp(`\\.\\s*(?:toUIMessageStreamResponse|pipeUIMessageStreamToResponse|toTextStreamResponse|pipeTextStreamToResponse)${CALL}`), module: 'ai',
+    what: 'the StreamTextResult response helpers (toUIMessageStreamResponse and friends) are deprecated in ai 7',
+    fix: 'Use createUIMessageStreamResponse({ stream: toUIMessageStream({ stream: result.stream }) }) from "ai".',
+  },
+  { re: /(?:^|[\s,{])experimental_telemetry\s*:/, what: 'experimental_telemetry is deprecated (Think TurnConfig and ai streamText/generateText)', fix: 'Rename it to telemetry.' },
+  { re: /(?:^|[\s,{;])onStepFinish\s*[:(]/, what: 'onStepFinish is deprecated (Think hook and ai streamText option)', fix: 'Use onStepEnd.' },
+  { re: /(?:^|[\s,{])stableTimeoutMs\s*:/, what: 'chatRecovery.stableTimeoutMs is deprecated and has no effect', fix: 'Remove it.' },
+  { re: /(?:^|[\s,{])maxOomRetries\s*:/, what: 'chatRecovery.maxOomRetries is deprecated', fix: 'Use maxInterruptedAttempts.' },
+  { re: /(?:^|[\s,{])externalizeToWorkspace\s*:/, what: 'mediaEviction.externalizeToWorkspace is deprecated and ignored (evicted bytes are always kept in the Workspace)', fix: 'Remove it.' },
+];
+
+// Named imports that are deprecated: module -> imported name -> [reason, replacement].
+const DEPRECATED_NAMED: Record<string, Record<string, [string, string]>> = {
+  ai: {
+    stepCountIs: ['stepCountIs was renamed in ai 7.0.0 and survives only as an alias', 'Import isStepCount.'],
+    generateObject: ['generateObject is deprecated in ai 7', 'Use generateText with output: Output.object({ schema }).'],
+    streamObject: ['streamObject is deprecated in ai 7', 'Use streamText with output: Output.object({ schema }).'],
+  },
+  agents: {
+    unstable_callable: ['unstable_callable is deprecated', 'Use @callable() from "agents".'],
+    AgentNamespace: ['AgentNamespace is deprecated', 'Use DurableObjectNamespace<YourAgent>.'],
+  },
+};
+
+const AFTER_TOOL_CALL_FIELDS: Record<string, string> = { durationMs: 'toolExecutionMs', success: 'toolOutput.type', output: 'toolOutput.output', error: 'toolOutput.error' };
+
+function findMethodWithParams(index: ClassIndex, decl: ClassDecl, name: string): (MethodHit & { params: string }) | undefined {
+  const code = index.files.get(decl.file)?.code;
+  if (!code) return undefined;
+  const re = new RegExp(`(?:^|[\\s;{}])(?:(?:public|protected|private|override|async|static)\\s+)*${name}\\s*\\(([^()]*)\\)\\s*(?::[^{;]*)?\\{`, 'g');
+  re.lastIndex = decl.bodyStart + 1;
+  for (let m = re.exec(code); m && m.index < decl.bodyEnd; m = re.exec(code)) {
+    if (innermostSpan(braceSpans(code, decl.bodyStart, decl.bodyEnd + 1), m.index + 1)?.[0] !== decl.bodyStart) continue;
+    const bodyStart = m.index + m[0].length - 1;
+    return { decl, start: m.index, bodyStart, bodyEnd: matchBrace(code, bodyStart), params: m[1] as string };
+  }
+  return undefined;
+}
+
+function checkDeprecatedApis(ctx: Ctx, files: SourceFile[], agents: AgentClass[], index: ClassIndex): void {
+  const warn = (file: SourceFile, offset: number, what: string, fix: string): void => {
+    add(ctx, { id: 'source.api.deprecated', severity: 'warn', file: file.rel, line: lineAt(file.text, offset), message: `${clip(what, 300)}.`, fix });
+  };
+  for (const f of files) {
+    const masked = maskStrings(f.code);
+    const importsModule = (name: string): boolean => f.imports.some(i => i.module === name);
+    for (const rule of DEPRECATED_CALLS) {
+      if (rule.module && !importsModule(rule.module)) continue;
+      const m = rule.re.exec(masked);
+      if (m) warn(f, m.index + (m[0].length - m[0].trimStart().length), rule.what, rule.fix);
+    }
+    for (const [local, b] of f.bindings) {
+      const hit = DEPRECATED_NAMED[b.module]?.[b.imported];
+      if (!hit) continue;
+      const offset = f.imports.find(i => i.module === b.module)?.offset ?? 0;
+      warn(f, offset, `${hit[0]}${local !== b.imported ? ` (imported as ${local})` : ''}`, hit[1]);
+    }
+  }
+  for (const a of agents) {
+    const file = index.files.get(a.decl.file);
+    if (!file) continue;
+    const stateHook = findMethodWithParams(index, a.decl, 'onStateUpdate');
+    if (stateHook) warn(file, stateHook.start + 1, `${a.exportName}.onStateUpdate() is the deprecated server-side state hook`, 'Rename it to onStateChanged(); behaviour is identical. (The client useAgent onStateUpdate option is not deprecated.)');
+    if (a.kind !== 'think') continue;
+    const scope = findMethodWithParams(index, a.decl, 'getScheduledTasksScope');
+    if (scope) {
+      add(ctx, { id: 'source.api.removed', severity: 'warn', file: file.rel, line: lineAt(file.text, scope.start + 1), message: `${a.exportName} overrides getScheduledTasksScope(), which was removed in @cloudflare/think 0.25.0; Think no longer calls it.`, fix: 'Delete the override.' });
+    }
+    const masked = maskStrings(file.code);
+    const before = findMethodWithParams(index, a.decl, 'beforeTurn');
+    if (before) {
+      const m = /(?:^|[\s,{])system\s*:/.exec(masked.slice(before.bodyStart, before.bodyEnd));
+      if (m) warn(file, before.bodyStart + m.index + 1, `${a.exportName}.beforeTurn() returns TurnConfig.system, which is deprecated`, 'Return instructions instead.');
+    }
+    const after = findMethodWithParams(index, a.decl, 'afterToolCall');
+    if (after) {
+      const body = masked.slice(after.bodyStart, after.bodyEnd);
+      const param = /^\s*([A-Za-z_$][\w$]*)/.exec(after.params)?.[1];
+      const destructured = /^\s*\{([^}]*)\}/.exec(after.params)?.[1];
+      const used = new Set<string>();
+      for (const [field] of Object.entries(AFTER_TOOL_CALL_FIELDS)) {
+        if (param && new RegExp(`\\b${param}\\s*\\.\\s*${field}\\b`).test(body)) used.add(field);
+        if (destructured && new RegExp(`(?:^|,)\\s*${field}\\s*(?:[:=,]|$)`).test(destructured)) used.add(field);
+      }
+      if (used.size) {
+        warn(file, after.start + 1, `${a.exportName}.afterToolCall() reads the deprecated ToolCallResultContext field${used.size > 1 ? 's' : ''} ${[...used].join(', ')}`, [...used].map(u => `${u} -> ${AFTER_TOOL_CALL_FIELDS[u]}`).join('; '));
+      }
+    }
+  }
+}
+
+async function checkCfPackage(ctx: Ctx, pkg: Pkg | null, cf: CfConfig): Promise<void> {
+  if (pkg) {
+    if (cf.importsCfConfig && !('cf' in pkg.deps)) {
+      add(ctx, { id: 'cf.package.cf-missing', severity: 'warn', file: 'package.json', message: `${cf.file} imports "cf/config", but package.json does not declare cf, so the import cannot resolve for collaborators and CI.`, fix: 'npm install -D cf' });
+    }
+    if (pkg.type !== 'module') {
+      add(ctx, {
+        id: 'cf.package.type-module', severity: pkg.type === 'commonjs' ? 'error' : 'warn', file: 'package.json', line: lineOf(pkg.text, '"type"'),
+        message: pkg.type === 'commonjs' ? `package.json sets "type": "commonjs", so loading ${cf.file} fails with "Cannot use import statement outside a module".` : `package.json has no "type": "module"; Node.js prints a warning each time cf loads ${cf.file}.`,
+        fix: 'Set "type": "module" in package.json.',
+      });
+    }
+    for (const [script, command] of Object.entries(pkg.scripts)) {
+      const m = /(?:^|[\s;&|])(?:npx\s+|pnpm\s+(?:exec\s+)?|bunx\s+|yarn\s+)?wrangler\s+(versions\s+upload|dev|deploy|types|build|tail)\b/.exec(command);
+      if (!m) continue;
+      const sub = (m[1] as string).replace(/\s+/g, ' ');
+      add(ctx, { id: 'cf.package.wrangler-script', severity: 'warn', file: 'package.json', line: lineOf(pkg.text, `"${script}"`), message: `Script "${script}" runs \`wrangler ${sub}\`, which does not read ${cf.file}.`, fix: `Use \`${WRANGLER_TO_CF[sub]}\`.` });
+    }
+  }
+  const tsText = await safeRead(ctx, 'tsconfig.json');
+  if (tsText === null) return;
+  let include: unknown;
+  try {
+    const parsed = parseJsonc(tsText);
+    include = isRecord(parsed) ? parsed.include : undefined;
+  } catch {
+    return;
+  }
+  if (!stringArray(include).some(i => i.replace(/^\.\//, '').startsWith('.cloudflare/types'))) {
+    add(ctx, { id: 'cf.types.tsconfig', severity: 'info', file: 'tsconfig.json', line: lineOf(tsText, '"include"'), message: 'tsconfig.json does not include ".cloudflare/types"; TypeScript wildcards skip dot-prefixed directories, so the Env types that `cf workers types` / `cf dev` generate are not picked up.', fix: 'Add ".cloudflare/types" (and "cloudflare.config.ts") to "include".' });
+  }
+}
+
 async function checkDecorators(ctx: Ctx, files: SourceFile[]): Promise<void> {
   const users = files.filter(f => /^[ \t]*@[A-Za-z_$][\w$.]*\s*(?:\(|$)/m.test(f.code));
   const first = users[0];
@@ -1188,7 +1682,7 @@ async function checkDecorators(ctx: Ctx, files: SourceFile[]): Promise<void> {
   }
   const extendsAgents = stringArray(Array.isArray(tsconfig.extends) ? tsconfig.extends : [tsconfig.extends]).some(e => e.startsWith('agents/tsconfig'));
   if (!viteFile && !extendsAgents && options.experimentalDecorators !== true) {
-    add(ctx, { id: 'source.decorators.toolchain', severity: 'info', file: first.rel, line, message: `Decorators are used but ${tsText ? 'tsconfig.json does not extend "agents/tsconfig"' : 'there is no tsconfig.json'}. Wrangler's esbuild handles TC39 decorators; other bundlers must support the 2023-11 decorators proposal (target ES2021+).`, fix: 'Add { "extends": "agents/tsconfig" } to tsconfig.json.' });
+    add(ctx, { id: 'source.decorators.toolchain', severity: 'info', file: first.rel, line, message: `Decorators are used but ${tsText ? 'tsconfig.json does not extend "agents/tsconfig"' : 'there is no tsconfig.json'}. The esbuild bundle that cf dev / cf build use without a Vite config handles TC39 decorators; other bundlers must support the 2023-11 decorators proposal (target ES2021+).`, fix: 'Add { "extends": "agents/tsconfig" } to tsconfig.json.' });
   }
 }
 
@@ -1210,9 +1704,10 @@ function checkImports(ctx: Ctx, files: SourceFile[], thinkSubpaths: string[], su
         add(ctx, { id: 'source.import.deprecated', severity: 'warn', file: f.rel, line, message: 'createExecuteTool / createExecuteRuntime from "@cloudflare/think/tools/execute" are deprecated and will be removed along with @cloudflare/codemode.', fix: 'Give the Workspace a codemode backend with a `codemode:tools` module (createToolBindings(forAISDKTools(() => this.getTools())) from @cloudflare/computer) and let the model use exec.' });
         continue;
       }
-      if (imp.module === '@cloudflare/think/tools/browser') {
+      const deprecated = DEPRECATED_IMPORTS[imp.module];
+      if (deprecated) {
         reported.add(key);
-        add(ctx, { id: 'source.import.codemode-backed', severity: 'info', file: f.rel, line, message: '"@cloudflare/think/tools/browser" is not deprecated, but its browser_execute tool runs on the codemode runtime that is slated for removal with @cloudflare/codemode; the quick-action tools (createQuickActionTools) do not depend on it.' });
+        add(ctx, { id: 'source.import.deprecated', severity: 'warn', file: f.rel, line, message: `Imports "${imp.module}": ${deprecated.message}`, fix: deprecated.fix });
         continue;
       }
       if (imp.module.startsWith('@cloudflare/think/')) {
@@ -1226,26 +1721,37 @@ function checkImports(ctx: Ctx, files: SourceFile[], thinkSubpaths: string[], su
   }
 }
 
-function checkAgentMemory(ctx: Ctx, cfg: WranglerConfig | null, files: SourceFile[]): void {
+function checkAgentMemory(ctx: Ctx, cfg: ConfigView | null, files: SourceFile[]): void {
+  if (cfg?.memoryUnknown) return;
+  const cli: ProjectCli = cfg?.cli ?? 'cf';
   const seen = new Set<string>();
   for (const f of files) {
     for (const m of f.code.matchAll(/\benv\.([A-Za-z_$][\w$]*)\.getProfile\s*\(/g)) {
       const binding = m[1] as string;
       if (seen.has(binding)) continue;
       seen.add(binding);
-      if (cfg && cfg.agentMemoryBindings.includes(binding)) continue;
-      add(ctx, { id: 'wrangler.agent-memory.missing', severity: 'warn', file: f.rel, line: lineAt(f.text, m.index ?? 0), message: `env.${binding}.getProfile() looks like Agent Memory, but ${cfg ? cfg.file : 'the Wrangler config'} has no agent_memory binding named "${binding}". Agent Memory is in private beta and needs a namespace created first.`, fix: `Add "agent_memory": [{ "binding": "${binding}", "namespace": "<namespace>" }].` });
+      if (cfg && cfg.memory.includes(binding)) continue;
+      const where = cfg ? cfg.file : 'the project config';
+      add(ctx, {
+        id: `${cli}.agent-memory.missing`, severity: 'warn', file: f.rel, line: lineAt(f.text, m.index ?? 0),
+        message: cli === 'cf'
+          ? `env.${binding}.getProfile() looks like Agent Memory, but ${where} has no bindings.agentMemory() entry named "${binding}" in worker.env. Agent Memory is in private beta and the namespace must exist before deploy.`
+          : `env.${binding}.getProfile() looks like Agent Memory, but ${where} has no agent_memory binding named "${binding}". Agent Memory is in private beta and needs a namespace created first.`,
+        fix: cli === 'cf'
+          ? `Add ${binding}: bindings.agentMemory({ namespace: "<namespace>" }) to worker.env; create the namespace with \`cf agent-memory create-namespace\`.`
+          : `Add "agent_memory": [{ "binding": "${binding}", "namespace": "<namespace>" }].`,
+      });
     }
   }
 }
 
-async function collectSources(ctx: Ctx, cfg: WranglerConfig | null, maxFiles: number): Promise<{ files: SourceFile[]; complete: boolean }> {
+async function collectSources(ctx: Ctx, entry: string | undefined, maxFiles: number): Promise<{ files: SourceFile[]; complete: boolean }> {
   const rels = new Set<string>();
   let complete = true;
   const listed = await safeList(ctx, 'src', maxFiles + 1);
   if (listed.length > maxFiles) complete = false;
   for (const r of listed.slice(0, maxFiles)) rels.add(r);
-  const main = cfg?.main?.replace(/^\.\//, '');
+  const main = entry?.replace(/^\.\//, '');
   if (main && !main.startsWith('src/') && !main.split(/[\\/]/).includes('..')) {
     const dir = path.posix.dirname(main);
     if (dir === '.') rels.add(main);
@@ -1304,14 +1810,17 @@ export async function runDoctor(fs: ProjectFs, opts: DoctorOptions = {}): Promis
     try {
       const raw: unknown = JSON.parse(pkgText);
       const rec = isRecord(raw) ? raw : {};
-      pkg = { text: pkgText, deps: { ...stringRecord(rec.devDependencies), ...stringRecord(rec.dependencies) }, scripts: stringRecord(rec.scripts) };
+      pkg = { text: pkgText, deps: { ...stringRecord(rec.devDependencies), ...stringRecord(rec.dependencies) }, scripts: stringRecord(rec.scripts), ...(typeof rec.type === 'string' ? { type: rec.type } : {}) };
     } catch (error) {
       add(ctx, { id: 'package.invalid-json', severity: 'error', file: 'package.json', message: `package.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
 
-  const { config } = await loadWrangler(ctx);
-  const { files, complete } = await collectSources(ctx, config, maxFiles);
+  const cf = await loadCf(ctx);
+  const { config } = await loadWrangler(ctx, cf);
+  const entry = cf ? (typeof cf.entrypoint === 'string' ? cf.entrypoint : undefined) : config?.main;
+  const { files, complete } = await collectSources(ctx, entry, maxFiles);
+  const cli: ProjectCli = !cf && config ? 'wrangler' : 'cf';
   const index = buildIndex(files);
   const agents = agentClasses(index, files);
   const imports = new Set(files.flatMap(f => f.imports.map(i => i.module)));
@@ -1327,19 +1836,33 @@ export async function runDoctor(fs: ProjectFs, opts: DoctorOptions = {}): Promis
   if (projectKind === 'not-think') {
     add(ctx, { id: 'project.not-think', severity: 'info', message: 'No @cloudflare/think or agents dependency and no class extending Think/Agent was found; nothing to check.' });
   } else {
-    if (pkg) await checkPackages(ctx, pkg, projectKind, imports);
-    if (config) {
-      const exported = new Set(files.flatMap(f => [...f.exportedNames]));
-      const exportsComplete = complete && !files.some(f => f.starExport);
+    if (pkg) await checkPackages(ctx, pkg, projectKind, imports, cli);
+    const exported = new Set(files.flatMap(f => [...f.exportedNames]));
+    const exportsComplete = complete && !files.some(f => f.starExport);
+    if (cf) {
+      checkCf(ctx, cf, agents, index, exported, exportsComplete);
+      await checkCfPackage(ctx, pkg, cf);
+    } else if (config) {
       checkWrangler(ctx, config, agents, index, exported, exportsComplete);
+      add(ctx, {
+        id: 'wrangler.migrate-to-cf', severity: 'info', file: config.file,
+        message: `This is a legacy Wrangler project (${config.file}, no ${CF_CONFIG_FILE}). It keeps working with wrangler dev/deploy; cf is the primary CLI going forward.`,
+        fix: `Only when you want to switch: run \`cf migrate --dry-run\` to preview, then \`cf migrate\` to write ${CF_CONFIG_FILE}. Keep each agent's env Durable Object binding (bindings.durableObject) rather than the ctx.exports rewrite it suggests: routeAgentRequest finds agents through env.`,
+      });
     } else if (!ctx.findings.some(f => f.id === 'wrangler.parse-failed' || f.id === 'wrangler.toml-unparsed')) {
-      add(ctx, { id: 'wrangler.missing', severity: 'error', message: 'No wrangler.json, wrangler.jsonc or wrangler.toml at the project root.', fix: 'Create wrangler.jsonc with main, compatibility_date, compatibility_flags ["nodejs_compat"], durable_objects bindings and new_sqlite_classes migrations.' });
+      add(ctx, {
+        id: 'cf.config.missing', severity: 'error',
+        message: `No ${CF_CONFIG_FILE} (or legacy wrangler config) at the project root, so \`cf dev\` / \`cf deploy\` have nothing to run.`,
+        fix: `Run \`cf init .\`, or create ${CF_CONFIG_FILE}: import { bindings, defineConfig, exports } from "cf/config"; export default defineConfig({ worker: { name, compatibilityDate, compatibilityFlags: ["nodejs_compat"], entrypoint: "src/server.ts", env: { MyAgent: bindings.durableObject({ worker: name, exportName: "MyAgent" }) }, exports: { MyAgent: exports.durableObject({ storage: "sqlite" }) } } }).`,
+      });
     }
     const thinkPkg = await installedPackage(ctx, '@cloudflare/think');
     const exportsMap = thinkPkg && isRecord(thinkPkg.exports) ? Object.keys(thinkPkg.exports) : null;
     checkImports(ctx, files, exportsMap ?? PINNED_THINK_SUBPATHS, exportsMap ? 'installed package exports' : 'pinned 0.25.2 exports');
-    checkClassSource(ctx, config, agents, index);
-    checkAgentMemory(ctx, config, files);
+    const view = configView(cf, config);
+    checkClassSource(ctx, view, agents, index);
+    checkAgentMemory(ctx, view, files);
+    checkDeprecatedApis(ctx, files, agents, index);
     await checkDecorators(ctx, files.filter(f => !f.rel.startsWith('vite.config.')));
   }
 
@@ -1354,7 +1877,7 @@ export async function runDoctor(fs: ProjectFs, opts: DoctorOptions = {}): Promis
 // boundary: an ancestor of rootDir that installed packages under node_modules/ may resolve into
 // (pnpm and other workspaces link node_modules/<pkg> to a store above the project).
 export type NodeFsLimits = { maxFileBytes?: number; maxDepth?: number; boundary?: string };
-const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.wrangler', '.git']);
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.wrangler', '.cloudflare', '.git']);
 
 function checkRel(rel: string): string {
   if (typeof rel !== 'string' || rel.includes('\0')) throw new Error('invalid path');

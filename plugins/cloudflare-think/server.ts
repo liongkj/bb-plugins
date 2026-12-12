@@ -5,12 +5,18 @@ import {
   CLOUDFLARE_MCP_SERVERS,
   CONNECT_COMMAND,
   CONNECTION_SETTINGS,
+  contributedDocsMcp,
   describeConnection,
   disconnectedView,
+  DOCS_MCP_SERVERS,
+  MCP_GATEWAY_EXPERIMENT,
+  MCP_SETTINGS_PATH,
   mcpCommands,
+  mcpGuide,
   openConnection,
   PERMISSION_ROWS,
   resolveConnect,
+  TOKEN_PARITY_NOTE,
   type RemoteDeps,
 } from './connection.js';
 import { hostContract } from './contract.js';
@@ -23,7 +29,6 @@ import {
   formatDeployed,
   formatDocsCheck,
   formatDoctor,
-  formatMcpGuide,
   formatMemories,
   formatMemory,
   formatMemoryNamespaces,
@@ -45,6 +50,7 @@ import {
   queryThinkTurns,
   recallMemory,
   summarizeMemory,
+  TRACE_OPT_IN,
 } from './remote.js';
 import { resolveTarget, TargetResolutionError, type Target, type TargetRequest } from './target.js';
 
@@ -53,7 +59,7 @@ const REMOTE_TRACE_MAX = 50;
 const HOUR_MS = 3_600_000;
 const RETENTION_MS = 7 * 24 * HOUR_MS;
 const NOT_CONNECTED_TOOL =
-  'Cloudflare is not connected on this bb server. Ask the user to create a read-only API token '
+  'not_connected: Cloudflare is not connected on this bb server. Ask the user to create a read-only API token '
   + `(${TOKEN_DASHBOARD_URL}) and run \`${CONNECT_COMMAND}\` in their own terminal. Never ask for the token in chat.`;
 
 /** Mirrors remote.ts segment(): `.`/`..` would be resolved by URL and retarget the request. */
@@ -67,7 +73,7 @@ const commonOptions = {
 } as const;
 const stateOptions = {
   ...commonOptions,
-  'persist-to': { type: 'string', aliases: ['persistTo'], description: 'wrangler dev --persist-to directory, relative to the project' },
+  'persist-to': { type: 'string', aliases: ['persistTo'], description: 'State directory given to `cf dev` (or legacy `wrangler dev`) with --persist-to, relative to the project' },
 } as const;
 
 type HostFailure = { code: HostErrorCode | 'host_error'; message: string };
@@ -90,8 +96,8 @@ function hostHint(code: HostFailure['code'], surface: Surface): string | undefin
     case 'outside_root':
       return 'Only directories inside the thread environment (or the current directory outside a thread) can be read.';
     case 'no_state': {
-      const persist = surface.persistTo !== undefined ? '' : cli ? ', or pass --persist-to if wrangler dev uses one' : ', or pass persistTo if wrangler dev uses --persist-to';
-      return `Run \`wrangler dev\` in the project and send the agent a message first${persist}.`;
+      const persist = surface.persistTo !== undefined ? '' : cli ? ', or pass --persist-to if the dev server uses one' : ', or pass persistTo if the dev server runs with --persist-to';
+      return `Run \`cf dev\` (or \`wrangler dev\` in a legacy Wrangler project) and send the agent a message first${persist}; cf dev writes .cloudflare/state/v3, wrangler dev .wrangler/state/v3.`;
     }
     case 'agent_not_found':
       return cli ? 'Run `bb think state` without --agent to list instance names.' : 'Call think_state without agent to list instance names.';
@@ -123,6 +129,12 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: {} });
   const settings = bb.settings.define(CONNECTION_SETTINGS);
   const now = () => (deps.now ? deps.now() : Date.now());
+
+  // The MCP provider is synchronous and settings are async: cache the flag. It applies at the next session start anyway.
+  let docsMcp: boolean = CONNECTION_SETTINGS.docsMcp.default;
+  void settings.get().then((values) => { docsMcp = values.docsMcp; }, () => undefined);
+  settings.onChange((next) => { docsMcp = next.docsMcp; });
+  bb.agents.experimental_contributeMcpServers(() => contributedDocsMcp(docsMcp));
 
   async function target(request: TargetRequest): Promise<Target> {
     try {
@@ -282,10 +294,10 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
       name: 'think',
       summary: 'Cloudflare Think agent development: doctor, local state, traces, docs',
       description:
-        'Project files and wrangler dev state are read on the machine that holds the thread environment. Output is bounded; pass --json for the full structured result.',
+        'Project files and local dev state (`cf dev` → .cloudflare/state/v3; legacy `wrangler dev` → .wrangler/state/v3) are read on the machine that holds the thread environment. Output is bounded; pass --json for the full structured result.',
       commands: {
         doctor: cliCommand({
-          summary: 'Check a Think project (package versions, wrangler config, source, schedules)',
+          summary: 'Check a Think project (package versions, cloudflare.config.ts or legacy Wrangler config, source, schedules)',
           positionals: pathPositional,
           options: commonOptions,
           async run(input, ctx) {
@@ -296,7 +308,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
           },
         }),
         state: cliCommand({
-          summary: 'List local wrangler dev agents, or show one agent\'s context blocks, messages and scheduled jobs',
+          summary: 'List local dev agents (cf dev, or legacy wrangler dev), or show one agent\'s context blocks, messages and scheduled jobs',
           positionals: pathPositional,
           options: {
             ...stateOptions,
@@ -316,11 +328,11 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
           },
         }),
         trace: cliCommand({
-          summary: 'Show recent chat turns: local wrangler dev trace store, or deployed agents with --remote',
+          summary: 'Show recent chat turns: local dev trace store, or deployed agents with --remote',
           description:
-            'Without --remote: reads the wrangler dev trace store on the project machine. With --remote: reads deployed agents through the '
-            + 'Workers Observability agent traces API (beta) of the connected Cloudflare account (`bb think connect`); the Worker must deploy with '
-            + 'observability.traces.enabled and observability.agents.enabled. Remote turns have no persist_* steps, storage ops or logs; the output lists what is missing.',
+            'Without --remote: reads the local dev trace store (cf dev, or legacy wrangler dev) on the project machine. With --remote: reads deployed agents through the '
+            + `Workers Observability agent traces API (beta) of the connected Cloudflare account (\`bb think connect\`); ${TRACE_OPT_IN}. `
+            + 'Remote turns have no persist_* steps, storage ops or logs; the output lists what is missing.',
           positionals: pathPositional,
           options: {
             ...stateOptions,
@@ -394,15 +406,15 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
           },
         }),
         connect: cliCommand({
-          summary: 'Connect a Cloudflare API token (stored as a server-side secret), or print the MCP sign-in commands with --mcp',
+          summary: 'Connect a Cloudflare API token (stored as a server-side secret), or show how to add Cloudflare\'s MCP servers with --mcp',
           description:
             `Verifies the token, picks the account and stores both on this bb server. The token is never printed. Create a read-only, account-scoped token at ${TOKEN_DASHBOARD_URL}.\n`
             + `Minimum permissions per command:\n${permissionsText()}\n`
-            + `Pipe the token from your own terminal: ${CONNECT_COMMAND} [--account <id>]`,
+            + `Pipe the token from your own terminal: ${CONNECT_COMMAND} [--account <id>]\n${TOKEN_PARITY_NOTE}`,
           options: {
             token: { type: 'string', stdin: true, description: 'Cloudflare API token; pipe it with --token-stdin instead of passing it inline' },
             account: { type: 'string', description: 'Account id (32 hex) when the token sees several accounts; required for account tokens (cfat_ or legacy unprefixed account tokens)' },
-            mcp: { type: 'boolean', description: "Print the bb mcp-gateway commands that add and sign in to Cloudflare's official MCP servers" },
+            mcp: { type: 'boolean', description: `How to add Cloudflare's official MCP server (${MCP_SETTINGS_PATH}, or the bb mcp-gateway commands) and which docs servers this plugin adds itself` },
             json: jsonOption,
           },
           constraints: [
@@ -411,9 +423,16 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
           ],
           async run(input, ctx) {
             if (input.options.mcp) {
+              const docsContributed = (await settings.get()).docsMcp;
               return input.options.json
-                ? jsonResult({ servers: CLOUDFLARE_MCP_SERVERS, commands: mcpCommands(), enableExperiment: 'bb settings experiment mcpGateway true' })
-                : { exitCode: 0, stdout: formatMcpGuide() };
+                ? jsonResult({
+                    servers: CLOUDFLARE_MCP_SERVERS,
+                    settingsPath: MCP_SETTINGS_PATH,
+                    enableExperiment: MCP_GATEWAY_EXPERIMENT,
+                    commands: mcpCommands(),
+                    contributed: docsContributed ? DOCS_MCP_SERVERS.map((server) => server.slug) : [],
+                  })
+                : { exitCode: 0, stdout: mcpGuide({ docsContributed }) };
             }
             const token = input.options.token?.trim();
             if (!token) {
@@ -590,12 +609,12 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
   }
 
   const pathParam = z.string().max(4096).optional().describe('Project directory; absolute, or relative to the thread environment root. Defaults to the environment root.');
-  const persistParam = z.string().max(4096).optional().describe('wrangler dev --persist-to directory, relative to the project');
+  const persistParam = z.string().max(4096).optional().describe('State directory given to cf dev (or legacy wrangler dev) with --persist-to, relative to the project');
 
   bb.agents.registerTool({
     name: 'think_doctor',
     description:
-      'Check a Cloudflare Think (@cloudflare/think) project for setup problems: package and peer versions, wrangler Durable Object bindings and SQLite migrations, removed framework imports, invalid declared schedules. Returns findings with ids, files and fixes.',
+      'Check a Cloudflare Think (@cloudflare/think) project for setup problems: package and peer versions, Durable Object bindings and SQLite migrations (cloudflare.config.ts or legacy Wrangler config), removed framework imports, invalid declared schedules. Returns findings with ids, files and fixes.',
     presentation: { label: { pending: 'Checking Think project', completed: 'Checked Think project' } },
     parameters: z.object({ path: pathParam }),
     async execute({ path }, { threadId, signal }) {
@@ -606,7 +625,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
   bb.agents.registerTool({
     name: 'think_state',
     description:
-      'Read local wrangler dev state of Cloudflare Think agents. Without agent: lists Durable Object instances. With agent (instance name or .sqlite file): shows context blocks (memory), the stored transcript with tool calls, scheduled jobs, compactions and task runs. Read-only; safe while wrangler dev runs.',
+      'Read local dev state of Cloudflare Think agents (cf dev → .cloudflare/state/v3; legacy wrangler dev → .wrangler/state/v3). Without agent: lists Durable Object instances. With agent (instance name or .sqlite file): shows context blocks (memory), the stored transcript with tool calls, scheduled jobs, compactions and task runs. Read-only; safe while the dev server runs.',
     presentation: { label: { pending: 'Reading Think agent state', completed: 'Read Think agent state' } },
     parameters: z.object({
       path: pathParam,
@@ -624,7 +643,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
   bb.agents.registerTool({
     name: 'think_trace',
     description:
-      'Show recent chat turns of local Cloudflare Think agents from the wrangler dev trace store: per-turn timeline, model calls with finish reasons and token usage, tool executions with timings and errors.',
+      'Show recent chat turns of local Cloudflare Think agents from the local dev trace store (cf dev, or legacy wrangler dev): per-turn timeline, model calls with finish reasons and token usage, tool executions with timings and errors.',
     presentation: { label: { pending: 'Reading Think traces', completed: 'Read Think traces' } },
     parameters: z.object({
       path: pathParam,
@@ -637,7 +656,11 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
       return (await traceText(t, { instance, persistTo, limit: limit ?? 5 }, { kind: 'tool', persistTo }, signal)).text;
     },
   });
-  const notConnectedNote = 'Needs a Cloudflare connection on this bb server (the user runs `bb think connect --token-stdin`); refuses with instructions otherwise. Never ask the user for the token.';
+  // Always registered: a configure() selection only applies when a session starts, so gating would hide the tools
+  // for the rest of a thread whose user connects mid-thread. The refusal is cheap and makes no request.
+  const notConnectedNote =
+    'Until the user connects Cloudflare on this bb server (`bb think connect --token-stdin` in their own terminal), it makes no request and fails with not_connected '
+    + 'and instructions to relay. Never ask the user for the token.';
 
   bb.agents.registerTool({
     name: 'think_remote_trace',

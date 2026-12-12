@@ -5,7 +5,8 @@ import { z } from 'zod';
  * Minimal Cloudflare REST client for the plugin server. The token lives only in the request
  * header: it is never stored on the error, never echoed in a message, and every string built
  * from a response or a network failure passes through `redact` before it leaves this module.
- * Contracts: .research/cf-api.md (UNVERIFIED-LIVE: built from the OpenAPI schema and docs).
+ * Contracts: Cloudflare's OpenAPI schema and developers.cloudflare.com (see
+ * skills/cloudflare-think/references/cloudflare-account.md). UNVERIFIED-LIVE.
  */
 
 export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4';
@@ -231,7 +232,7 @@ function hintFor(status: number, items: CloudflareErrorItem[], options: { permis
     return wrongType
       ? 'Cloudflare rejected the token for this endpoint (code 1000): it is the wrong token type (user vs account token) for this check, expired, or revoked. '
         + `Create a new token at ${TOKEN_DASHBOARD_URL} and run \`bb think connect --token-stdin\` again.`
-      : `The token is invalid, expired or revoked. Create a new one at ${TOKEN_DASHBOARD_URL} and reconnect with \`printf '%s' "$CF_TOKEN" | bb think connect --token-stdin\`.`;
+      : `The token is invalid, expired or revoked. Create a new one at ${TOKEN_DASHBOARD_URL} and reconnect with \`printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin\`.`;
   }
   if (status === 403) {
     const need = options.permission ? `The token lacks the permission for this call; grant one of: ${options.permission}. ` : 'The token lacks the permission for this call. ';
@@ -267,7 +268,7 @@ export class CloudflareClient {
       throw new CloudflareApiError({
         kind: 'invalid_token',
         message: 'the Cloudflare API token is malformed (expected 20+ printable characters without spaces)',
-        hint: `Copy the token value shown once at creation (${TOKEN_DASHBOARD_URL}) and pipe it: printf '%s' "$CF_TOKEN" | bb think connect --token-stdin`,
+        hint: `Copy the token value shown once at creation (${TOKEN_DASHBOARD_URL}) and pipe it: printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin`,
       });
     }
     this.#token = token;

@@ -93,7 +93,7 @@ The `Session` methods `addContext`, `removeContext`, `getContextBlock(s)`, `repl
 - On the first turn, Think renders every block and stores the result as the system prompt. Later requests reuse that exact text, across restarts, so the provider's prompt cache keeps working.
 - A model write through `set_context` is saved at once, but the frozen prompt does not change. The tool call in the transcript tells the model what it wrote.
 - A code write through `setBlock` or `appendToBlock` reaches the model once, after the next user message.
-- A block with `whenChanged: "remind"` whose value differs from the frozen prompt is added to the newest user message of every request until a refresh. This breaks the cache from that message on, so use it only for values that must change mid-conversation (the date, workspace state). Return stable values from `get()` (a date, not a timestamp), because any difference counts as a change.
+- A block with `whenChanged: "remind"` whose value changed is sent once, after that turn's user message. Think records the reminder there and replays it in the same place on later turns, so only the new suffix misses the prompt cache. Use it for values that must change mid-conversation (the date, workspace state). Return stable values from `get()` (a date, not a timestamp), because any difference counts as a change and adds another reminder. The 0.24 page `think-context.md` says reminders are not stored; that is out of date.
 - Think refreshes after a compaction and after the history is cleared. To refresh at another time, call `this.context.refreshSystemPrompt()`.
 - The skills catalog is itself a `"remind"` block.
 
@@ -161,15 +161,17 @@ Notes:
 
 Agent Memory is a managed memory service bound to a Worker. It is in private beta, and the API can change. Source: developers.cloudflare.com/agent-memory (Workers API page, captured for this plugin).
 
-Wrangler config (`wrangler.jsonc`):
+Binding in `cloudflare.config.ts` (UNVERIFIED against a deploy; checked against the `@cloudflare/config` types only):
 
-```jsonc
-{
-	"agent_memory": [{ "binding": "MEMORY", "namespace": "my-namespace" }]
-}
+```ts
+env: { MEMORY: bindings.agentMemory({ namespace: "my-namespace" }) },
 ```
 
-`npx wrangler types` generates `MEMORY: AgentMemoryNamespace` in `Env`.
+`cf workers types` then gives `MEMORY: AgentMemoryNamespace` in `Env`. Create the namespace first with `cf agent-memory create-namespace` (see `cf-projects.md`).
+
+Legacy Wrangler project: `"agent_memory": [{ "binding": "MEMORY", "namespace": "my-namespace" }]` in the existing Wrangler config, then `wrangler types`.
+
+The types come from `@cloudflare/workers-types` (checked in 5.20261208.1, `index.d.ts` around lines 4740-4970: `AgentMemoryNamespace`, `AgentMemoryProfile`, `AgentMemoryMemory`, ...). The method list below matches them.
 
 Namespace methods:
 
@@ -194,9 +196,11 @@ Cloudflare's own guide exposes `recall()` as a tool (`search_memory`) and calls 
 
 ### Adapter sketch: Agent Memory as a Think context block
 
-UNTESTED. Not run against a real Agent Memory namespace; the binding is private beta. It type-checks only against the shapes documented above. Verify before relying on it.
+UNTESTED at runtime: not run against a real Agent Memory namespace (private beta). It type-checks with `tsc` against agents 0.36.0 and `@cloudflare/workers-types` 5.20261208.1. Verify before relying on it.
 
-Mapping: `search(query)` → `recall(query)`, `set(key, content)` → `remember({ content })`, `get()` → a short count, so the frozen prompt stays stable.
+Mapping: `search(query)` → `recall(query)`, `set(key, content)` → `remember({ content })`, `get()` → a constant line, so the frozen prompt stays stable and the first turn makes no extra call.
+
+Think makes up the `key` passed to `set()`: for a searchable block it is a slug of the model's `metadata.title`, or a slug of the content plus a hash. It is not a label the model chose, so the adapter does not store it.
 
 ```ts
 import type { SearchProvider } from "agents/context";
@@ -209,6 +213,8 @@ function clampUtf8(text: string, maxBytes: number): string {
 	return new TextDecoder().decode(bytes.slice(0, maxBytes)).replace(/�+$/, "");
 }
 
+const MAX_RESULT_CHARS = 4000;
+
 export function agentMemoryProvider(
 	memory: AgentMemoryNamespace,
 	profileName: string,
@@ -217,17 +223,18 @@ export function agentMemoryProvider(
 	const profile = () => memory.getProfile(profileName);
 	return {
 		async get() {
-			const { memories, cursor } = await (await profile()).list({ limit: 100 });
-			return `${memories.length}${cursor ? "+" : ""} stored memories. Use search_context to look them up.`;
+			return "Long-term memory about this user. Use search_context to look things up and set_context to store a new fact.";
 		},
 		async search(query) {
-			const { answer } = await (await profile()).recall(clampUtf8(query, RECALL_QUERY_MAX_BYTES), {
+			const { answer, candidates } = await (await profile()).recall(clampUtf8(query, RECALL_QUERY_MAX_BYTES), {
 				responseLength: "short",
 			});
-			return answer || null;
+			if (!answer && candidates.length === 0) return null;
+			const text = [answer, ...candidates.map((c) => `- ${c.summary}`)].filter(Boolean).join("\n");
+			return text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n[truncated]` : text;
 		},
-		async set(key, content) {
-			await (await profile()).remember({ content: key ? `${key}: ${content}` : content, sessionId });
+		async set(_key, content) {
+			await (await profile()).remember({ content, sessionId });
 		},
 	};
 }
@@ -247,7 +254,7 @@ configureContext() {
 
 Open questions about the sketch:
 
-- `get()` runs while the prompt is built. A `list()` call there adds latency to the first turn and to each refresh. A constant string is cheaper.
+- `get()` runs while the prompt is built. A count from `list()` would add a call to the first turn and to each refresh, and would change the prompt whenever the count changes. The constant string avoids both.
 - Profile naming: one profile per user (not per conversation) is the usual choice. `this.name` is the Durable Object instance name. Map it to a user ID yourself if conversations are per-thread.
 - To extract memories from the conversation automatically, call `ingest()` in addition: from `onChatResponse`, after a compaction, or from a scheduled task. Convert Think's `UIMessage` parts to `{ role, content }` text and keep each content under 32 KB.
 

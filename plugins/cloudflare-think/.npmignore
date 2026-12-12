@@ -1,5 +1,5 @@
 node_modules/
-.research/
 fixtures/
 scripts/
 *.test.ts
+.research/

@@ -7,7 +7,7 @@ Personal BB plugins maintained in one repository.
 - Account Pooler Custom — per-account quota switch thresholds for Claude and Codex.
 - Auto Settle — settle a thread when its pull request is merged, with or without the BB Sidebar plugin.
 - Close Terminal Button — inspect and close terminal sessions from a thread header.
-- Cloudflare Think — doctor, local agent state and traces, and version-pinned docs for Cloudflare Project Think agents.
+- Cloudflare Think — check `cf` (cloudflare.config.ts) and legacy Wrangler Think projects, read local agent state and traces, inspect deployed agents and Agent Memory, and ship version-pinned Think docs.
 - Thread Usage — show thread token, cache, and context metrics.
 - Thread Handoffs — show which threads were handed off to which, with sidebar badges and grouped chains.
 - Worktree Cleanup — audit and clean worktrees with human-gated recovery.

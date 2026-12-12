@@ -62,7 +62,19 @@ bb think disconnect            # deletes the stored token and account
 
 ### What `trace --remote` can and cannot show
 
-`trace --remote` uses the **agent traces API (beta)** of Workers Observability. The Worker must deploy with this in `wrangler.jsonc`:
+`trace --remote` uses the **agent traces API (beta)** of Workers Observability. The Worker must deploy with observability, traces and agent traces enabled.
+
+cf project, in `cloudflare.config.ts`:
+
+```ts
+worker: {
+	observability: { enabled: true, logs: { enabled: true }, traces: { enabled: true } },
+}
+```
+
+The cf 1.1.0 config types have no `agents` key, so a cf deploy may not turn on agent traces. UNVERIFIED: if `trace --remote` finds no agent spans for a cf-deployed Worker, this is the likely cause. Check the cf docs (`cf docs search "observability agents"`) before adding a key the types do not have. Do not create a Wrangler config to work around it.
+
+Legacy Wrangler project, in its existing Wrangler config:
 
 ```jsonc
 "observability": { "enabled": true, "traces": { "enabled": true }, "agents": { "enabled": true } }
@@ -74,7 +86,7 @@ The API returns only agent spans: `invoke_agent`, `chat <model>`, `execute_tool 
 - `chat_turn` spans
 - `persist_*` steps
 - `durable_object_storage_*` spans. The storage op count is 0 because it is not measured.
-- console logs
+- console logs. For live logs from a deployed Worker, the user can run `cf observability tail --worker <name>` (legacy: `wrangler tail <name>`). It needs a signed-in cf, so suggest it; do not sign in.
 - instance names, if neither `gen_ai.agent.id` (Think sets it to the Durable Object instance name on agent spans) nor `cloudflare.agents.session.name` is on the spans. `gen_ai.conversation.id` is the 64-hex Durable Object id and is shown as the session; `--agent <Class>/<instance>` matches either
 - per-span token usage, if `gen_ai.usage.*` is missing. Trace-level totals are used where available.
 - `cloudflare.agents.*` attributes
@@ -127,7 +139,7 @@ The client:
 
 ## B. Cloudflare's official MCP servers (OAuth)
 
-The bb plugin SDK has no API to add MCP connections or start a sign-in, so the plugin does not do it. `bb think connect --mcp` prints these commands for the user:
+The bb plugin SDK can add HTTP MCP servers with fixed headers to some providers' agent sessions (`experimental_contributeMcpServers`), but it cannot run an OAuth sign-in, and these servers need one. So the plugin does not add them. `bb think connect --mcp` prints these commands for the user:
 
 ```sh
 bb settings experiment mcpGateway true    # only if `bb mcp-gateway` is an unknown command (early access)
