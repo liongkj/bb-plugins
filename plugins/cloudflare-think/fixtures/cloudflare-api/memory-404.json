@@ -1,0 +1,12 @@
+{
+  "_source": "https://developers.cloudflare.com/agent-memory/api/http-api/ (Error responses: 404 namespace or profile not found) — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": false,
+  "errors": [
+    {
+      "code": 10004,
+      "message": "Namespace not found"
+    }
+  ],
+  "messages": [],
+  "result": null
+}

@@ -1,0 +1,12 @@
+{
+  "name": "bad-wrangler",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cloudflare/computer": "^0.10.0",
+    "@cloudflare/think": "^0.25.2",
+    "agents": "^0.36.0",
+    "ai": "^7.1.4",
+    "zod": "^4.6.7"
+  }
+}

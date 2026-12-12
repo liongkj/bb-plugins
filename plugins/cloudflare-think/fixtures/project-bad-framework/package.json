@@ -1,0 +1,17 @@
+{
+  "name": "bad-framework",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "think dev",
+    "types": "think types"
+  },
+  "dependencies": {
+    "@cloudflare/computer": "^0.10.0",
+    "@cloudflare/think": "^0.15.0",
+    "@ai-sdk/openai": "^3.0.0",
+    "agents": "^0.36.0",
+    "ai": "^6.0.0",
+    "zod": "^4.6.7"
+  }
+}

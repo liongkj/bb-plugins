@@ -1,0 +1,19 @@
+{
+  "_source": "https://developers.cloudflare.com/api/accounts/methods/list/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": [
+    {
+      "id": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+      "name": "Acme Personal",
+      "type": "enterprise"
+    }
+  ],
+  "result_info": {
+    "page": 2,
+    "per_page": 2,
+    "count": 1,
+    "total_count": 3
+  }
+}

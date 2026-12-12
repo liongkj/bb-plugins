@@ -1,0 +1,9 @@
+{
+  "_source": "https://developers.cloudflare.com/agent-memory/api/http-api/ — synthesized from the Cloudflare docs; request body key sessionId checked against the cf 1.1.0 agent-memory schema on 2026-12-12; NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "summary": "Session s-1: the user said they prefer tea."
+  }
+}
