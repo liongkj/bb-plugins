@@ -4,20 +4,42 @@ import {
   assertAccountId,
   CloudflareApiError,
   CloudflareClient,
+  LOGIN_COMMAND,
   TOKEN_DASHBOARD_URL,
+  type AuthMethod,
   type ClientOptions,
   type FetchLike,
   type TokenKind,
 } from './cloudflare.js';
+import { summarize, type GrantSummary, type LoginSession } from './login.js';
+import { readGrant } from './oauth.js';
 import { listAccounts, PERMISSIONS, probeCapabilities, verifyToken, type Account, type Probe, type TokenCheck } from './remote.js';
 
 /**
- * The plugin-owned Cloudflare connection: one API token per bb server, stored as a secret
- * setting (a 0600 file on the server, never in bb.db, never sent to the frontend or to hosts).
- * The token is read here, handed to a CloudflareClient and nowhere else.
+ * The plugin-owned Cloudflare connection, per bb server. Two methods, both stored as secret settings (a 0600
+ * file on the server, never in bb.db, never sent to the frontend or to hosts):
+ * - login (`bb think login`): an OAuth grant for Cloudflare's API MCP server; requests run through its
+ *   `execute` tool (mcp-transport.ts).
+ * - token (`bb think connect --token-stdin`): an API token sent to api.cloudflare.com; for CI and headless use.
+ * When both are stored, `preferredAuth` picks one (default: login). Credentials are read here, handed to a
+ * CloudflareClient and nowhere else.
  */
 
 export const CONNECTION_SETTINGS = {
+  oauthGrant: {
+    type: 'string',
+    label: 'Cloudflare login',
+    description: 'Written by `bb think login`, removed by `bb think logout`. Holds the OAuth tokens; do not edit.',
+    secret: true,
+  },
+  preferredAuth: {
+    type: 'select',
+    label: 'Preferred Cloudflare method',
+    description: 'Which credential remote commands use when both a login and an API token are stored. The other one is used when only it is stored.',
+    options: ['login', 'token'] as string[],
+    experimental_optionLabels: { login: 'Login (bb think login)', token: 'API token (bb think connect --token-stdin)' },
+    default: 'login',
+  },
   apiToken: {
     type: 'string',
     label: 'Cloudflare API token',
@@ -53,6 +75,8 @@ export type ConnectionSettings = PluginSettingsHandle<typeof CONNECTION_SETTINGS
 export type RemoteDeps = { fetch?: FetchLike; sleep?: ClientOptions['sleep']; now?: () => number };
 
 export const CONNECT_COMMAND = `printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin`;
+export { LOGIN_COMMAND };
+export const LOGIN_PASTE_COMMAND = "bb think login --code '<the address Cloudflare sent you to>'";
 
 /**
  * cf and Wrangler read CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID (and cf keeps its own `cf auth login`);
@@ -152,17 +176,45 @@ export function mcpGuide(options: { docsContributed: boolean }): string {
   ].join('\n');
 }
 
-export type OpenConnection = { client: CloudflareClient; accountId: string | null; accountName: string | null };
+export type OpenConnection = {
+  client: CloudflareClient;
+  method: AuthMethod;
+  accountId: string | null;
+  accountName: string | null;
+  /** Which credentials are stored, whichever is active. */
+  stored: { login: boolean; token: boolean };
+  preferred: AuthMethod;
+  login: GrantSummary | null;
+};
 
-/** Null when no token is stored. Throws `invalid_token` (without the value) for a malformed one. */
-export async function openConnection(settings: ConnectionSettings, deps: RemoteDeps): Promise<OpenConnection | null> {
+/** Which stored credential remote commands use. */
+export function activeMethod(stored: { login: boolean; token: boolean }, preferred: AuthMethod): AuthMethod | null {
+  if (stored.login && stored.token) return preferred;
+  if (stored.login) return 'login';
+  if (stored.token) return 'token';
+  return null;
+}
+
+/** Null when nothing is stored. Throws `invalid_token` (without the value) for a malformed API token. */
+export async function openConnection(settings: ConnectionSettings, deps: RemoteDeps, session: LoginSession): Promise<OpenConnection | null> {
   const values = await settings.get();
   const token = values.apiToken?.trim();
-  if (!token) return null;
+  const grant = readGrant(values.oauthGrant);
+  const stored = { login: grant !== null, token: Boolean(token) };
+  const preferred: AuthMethod = values.preferredAuth === 'token' ? 'token' : 'login';
+  const method = activeMethod(stored, preferred);
+  if (method === null) return null;
+  const client = method === 'login'
+    ? new CloudflareClient({ transport: session.transport(), sleep: deps.sleep, timeoutMs: 60_000 })
+    : new CloudflareClient({ token: token!, fetch: deps.fetch, sleep: deps.sleep });
   return {
-    client: new CloudflareClient({ token, fetch: deps.fetch, sleep: deps.sleep }),
+    client,
+    method,
     accountId: values.accountId ? values.accountId.toLowerCase() : null,
     accountName: values.accountName || null,
+    stored,
+    preferred,
+    login: grant ? summarize(grant) : null,
   };
 }
 
@@ -227,9 +279,17 @@ export async function resolveConnect(client: CloudflareClient, options: { accoun
 
 export type TokenState = 'active' | 'disabled' | 'expired' | 'rejected' | 'unchecked';
 
+export type LoginState = 'active' | 'rejected' | 'unchecked';
+
 export type ConnectionView = {
   connected: boolean;
   scope: 'this bb server (shared by every user, thread and machine)';
+  /** The credential remote commands use; null when not connected. */
+  method: AuthMethod | null;
+  stored: { login: boolean; token: boolean };
+  preferred: AuthMethod;
+  /** Login details (never the tokens). */
+  login: (GrantSummary & { state: LoginState; identity: string | null; detail: string | null }) | null;
   accountId: string | null;
   accountName: string | null;
   tokenKind: TokenKind | null;
@@ -240,18 +300,44 @@ export type ConnectionView = {
 
 export const SCOPE = 'this bb server (shared by every user, thread and machine)' as const;
 
-export function disconnectedView(): ConnectionView {
-  return { connected: false, scope: SCOPE, accountId: null, accountName: null, tokenKind: null, token: null, capabilities: null, notes: [] };
+export function disconnectedView(options: { preferred?: AuthMethod; notes?: string[] } = {}): ConnectionView {
+  return {
+    connected: false,
+    scope: SCOPE,
+    method: null,
+    stored: { login: false, token: false },
+    preferred: options.preferred ?? 'login',
+    login: null,
+    accountId: null,
+    accountName: null,
+    tokenKind: null,
+    token: null,
+    capabilities: null,
+    notes: options.notes ?? [],
+  };
 }
 
-/** Live check for `connect status` and after `connect`: verify, then one cheap read per capability. */
+/** True when the active credential was checked and works (used for `connect status` exit codes). */
+export function healthy(view: ConnectionView): boolean {
+  if (!view.connected) return true;
+  return view.method === 'login' ? view.login?.state === 'active' : view.token?.state === 'active';
+}
+
+/**
+ * Live check for `connect status`, `connect` and `login`: verify the active credential (token verify for an API
+ * token, MCP `whoami` for the login), then one cheap read per capability.
+ */
 export async function describeConnection(
   conn: OpenConnection,
-  options: { signal?: AbortSignal; verified?: TokenCheck; notes?: string[] },
+  options: { signal?: AbortSignal; verified?: TokenCheck; notes?: string[]; whoami?: (signal?: AbortSignal) => Promise<string | null> },
 ): Promise<ConnectionView> {
   const view: ConnectionView = {
     connected: true,
     scope: SCOPE,
+    method: conn.method,
+    stored: conn.stored,
+    preferred: conn.preferred,
+    login: null,
     accountId: conn.accountId,
     accountName: conn.accountName,
     tokenKind: conn.client.tokenKind,
@@ -259,21 +345,44 @@ export async function describeConnection(
     capabilities: null,
     notes: [...(options.notes ?? [])],
   };
-  let check = options.verified;
-  if (!check) {
-    try {
-      check = await verifyToken(conn.client, { accountId: conn.accountId ?? undefined, signal: options.signal });
-    } catch (error) {
-      if (!(error instanceof CloudflareApiError) || error.kind === 'aborted') throw error;
-      const state: TokenState = error.kind === 'unauthorized' || error.kind === 'forbidden' ? 'rejected' : 'unchecked';
-      view.token = { state, verifiedAs: null, expiresOn: null, detail: error.hint ? `${error.message}. ${error.hint}` : error.message };
-      return view;
-    }
+  if (conn.stored.login && conn.stored.token) {
+    view.notes.push(conn.method === 'login'
+      ? 'An API token is also stored; it is used only when preferredAuth is token (`bb plugin config cloudflare-think set preferredAuth token`).'
+      : 'A login is also stored but preferredAuth is token; `bb plugin config cloudflare-think set preferredAuth login` switches to it.');
   }
-  view.token = { state: check.status, verifiedAs: check.kind, expiresOn: check.expiresOn, detail: null };
-  if (!check.active) return view;
+  if (conn.method === 'login') {
+    if (!conn.login) return view;
+    view.login = { ...conn.login, state: 'unchecked', identity: null, detail: null };
+    if (options.whoami) {
+      try {
+        view.login.identity = await options.whoami(options.signal);
+        view.login.state = 'active';
+      } catch (error) {
+        if (!(error instanceof CloudflareApiError) || error.kind === 'aborted') throw error;
+        view.login.state = error.kind === 'unauthorized' ? 'rejected' : 'unchecked';
+        view.login.detail = error.hint ? `${error.message}. ${error.hint}` : error.message;
+        if (view.login.state === 'rejected') return view;
+      }
+    }
+  } else {
+    let check = options.verified;
+    if (!check) {
+      try {
+        check = await verifyToken(conn.client, { accountId: conn.accountId ?? undefined, signal: options.signal });
+      } catch (error) {
+        if (!(error instanceof CloudflareApiError) || error.kind === 'aborted') throw error;
+        const state: TokenState = error.kind === 'unauthorized' || error.kind === 'forbidden' ? 'rejected' : 'unchecked';
+        view.token = { state, verifiedAs: null, expiresOn: null, detail: error.hint ? `${error.message}. ${error.hint}` : error.message };
+        return view;
+      }
+    }
+    view.token = { state: check.status, verifiedAs: check.kind, expiresOn: check.expiresOn, detail: null };
+    if (!check.active) return view;
+  }
   if (!conn.accountId) {
-    view.notes.push('No account id is stored: run `bb think connect --token-stdin --account <account id>` again.');
+    view.notes.push(conn.method === 'login'
+      ? `No account id is stored: run \`${LOGIN_COMMAND} --account <account id>\`.`
+      : 'No account id is stored: run `bb think connect --token-stdin --account <account id>` again.');
     return view;
   }
   try {
@@ -283,4 +392,37 @@ export async function describeConnection(
     view.notes.push(`capability probe failed: ${error.message}`);
   }
   return view;
+}
+
+/**
+ * Picks the account for a fresh login: the one asked for, else the stored one if the login sees it, else the
+ * only one. Never throws for several accounts: the login is already stored, so the caller reports the choice.
+ */
+export async function resolveLoginAccount(
+  client: CloudflareClient,
+  options: { requested: string | null; current: string | null; signal?: AbortSignal },
+): Promise<{ account: { id: string; name: string | null } | null; accounts: Account[]; truncated: boolean; warning: string | null }> {
+  const requested = options.requested ? assertAccountId(options.requested) : null;
+  const { accounts, truncated } = await listAccounts(client, { signal: options.signal, max: 200 });
+  const find = (id: string) => accounts.find((a) => a.id.toLowerCase() === id);
+  if (requested) {
+    const match = find(requested);
+    if (!match && accounts.length > 0 && !truncated) {
+      throw new PluginCliError(`account ${requested} is not visible to this login`, {
+        code: 'account_not_visible',
+        hint: `The login sees: ${accountList(accounts)}. Run \`${LOGIN_COMMAND} --account <id>\` with one of those.`,
+      });
+    }
+    return { account: { id: requested, name: match?.name ?? null }, accounts, truncated, warning: match ? null : `account ${requested} was not in the login's account list; using it as given` };
+  }
+  const current = options.current ? find(options.current.toLowerCase()) : undefined;
+  if (current) return { account: { id: current.id.toLowerCase(), name: current.name }, accounts, truncated, warning: null };
+  if (accounts.length === 1) return { account: { id: accounts[0]!.id.toLowerCase(), name: accounts[0]!.name }, accounts, truncated, warning: null };
+  return { account: null, accounts, truncated, warning: null };
+}
+
+export function accountChoiceHint(accounts: Account[], truncated: boolean): string {
+  return accounts.length === 0
+    ? `The login sees no account. Run \`${LOGIN_COMMAND} --account <account id>\` (32 hex characters from dash.cloudflare.com/<account id>).`
+    : `The login sees ${accounts.length}${truncated ? '+' : ''} accounts: ${accountList(accounts)}. Pick one with \`${LOGIN_COMMAND} --account <account id>\`.`;
 }

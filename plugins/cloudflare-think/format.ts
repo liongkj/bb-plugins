@@ -1,6 +1,8 @@
 import type { AgentListResult, AgentSnapshotResult, DoctorResult, StateLookupOutput, TurnsResultOutput } from './contract.js';
 import { TOKEN_DASHBOARD_URL } from './cloudflare.js';
-import { CONNECT_COMMAND, PERMISSION_ROWS, type ConnectionView } from './connection.js';
+import { CONNECT_COMMAND, LOGIN_COMMAND, LOGIN_PASTE_COMMAND, PERMISSION_ROWS, type ConnectionView } from './connection.js';
+import type { LoginStart } from './login.js';
+import { MEMORY_SCOPE } from './oauth.js';
 import type { DocsCheck } from './docs.js';
 import {
   asTurnsResultOutput,
@@ -263,42 +265,98 @@ export function formatConnectGuide(): string {
   return [
     'Connect a Cloudflare account to read deployed Think agents (trace --remote, deployed, memory).',
     '',
-    `1. Create a read-only API token scoped to one account at ${TOKEN_DASHBOARD_URL}`,
-    '   (Create Token › Custom token). Grant only what you will use:',
-    ...PERMISSION_ROWS.map((row) => `     ${row.command.padEnd(width)}  ${row.permission}`),
-    '   A single Workers Metadata Read-Only grant covers both trace --remote and deployed.',
-    '2. In your own terminal (never paste the token into a chat), pipe it in:',
-    `     ${CONNECT_COMMAND} [--account <account id>]`,
+    'Sign in (recommended):',
+    `  1. Run \`${LOGIN_COMMAND}\` (add --memory for Agent Memory) and open the link it prints.`,
+    '  2. Approve on Cloudflare. Your browser then lands on a 127.0.0.1 address that does not load; that is expected.',
+    `  3. Copy that whole address and run: ${LOGIN_PASTE_COMMAND}`,
+    '     (or pipe it in: `pbpaste | bb think login --code-stdin`). Never paste it into a chat.',
+    '  The login lasts 30 days and refreshes itself; `bb think logout` revokes it.',
     '',
-    'The token is stored as a secret (a 0600 file) on this bb server and is shared by every user, thread',
+    'API token (CI and headless servers):',
+    `  1. Create a read-only API token scoped to one account at ${TOKEN_DASHBOARD_URL}`,
+    '     (Create Token › Custom token). Grant only what you will use:',
+    ...PERMISSION_ROWS.map((row) => `       ${row.command.padEnd(width)}  ${row.permission}`),
+    '  2. In your own terminal, pipe it in:',
+    `       ${CONNECT_COMMAND} [--account <account id>]`,
+    '  `bb think disconnect` removes it.',
+    '',
+    'Either credential is stored as a secret (a 0600 file) on this bb server and is shared by every user, thread',
     'and machine of it. It is never sent to machines, the app, logs, CLI output or agent tool output.',
-    '`bb think disconnect` removes it.',
-    "Prefer Cloudflare's official MCP servers with OAuth sign-in instead? Run `bb think connect --mcp`.",
+    'When both are stored the login is used, unless `bb plugin config cloudflare-think set preferredAuth token`.',
+    "Prefer adding Cloudflare's official MCP servers to bb itself? Run `bb think connect --mcp`.",
+    '',
+  ].join('\n');
+}
+
+export function formatLoginStart(start: LoginStart, options: { replacesLogin: boolean }): string {
+  const memory = start.scopes.includes(MEMORY_SCOPE);
+  return [
+    'Sign in to Cloudflare:',
+    '',
+    '1. Open this link in your browser, sign in and approve:',
+    '',
+    `   ${start.url}`,
+    '',
+    `2. Cloudflare then sends your browser to ${start.redirectUri}?code=…`,
+    '   That page does not load; this is expected. Copy the whole address from the address bar.',
+    '3. In your own terminal (never in a chat), run:',
+    `     ${LOGIN_PASTE_COMMAND}`,
+    '   or keep it out of shell history: `pbpaste | bb think login --code-stdin`',
+    '',
+    `Requested permissions: ${start.scopes.join(' ')}`,
+    memory
+      ? `Because ${MEMORY_SCOPE} is requested, Cloudflare preselects nothing: tick the permissions you want on its page.`
+      : 'Cloudflare preselects these on its page; you can untick any (the commands that need them then say so).',
+    `The link works once, until ${iso(start.expiresAt)} (10 minutes). Running \`${LOGIN_COMMAND}\` again replaces it.`,
+    ...(options.replacesLogin ? ['A login is already stored; it stays in use until the new one is completed.'] : []),
+    ...(start.clientRegistered ? ['(Registered this bb server as a public OAuth client with Cloudflare; it is reused next time.)'] : []),
     '',
   ].join('\n');
 }
 
 const PROBE_LABEL: Record<Probe['state'], string> = { granted: 'yes', denied: 'NO (denied)', unavailable: 'unavailable', error: 'unknown' };
 const CAPABILITY_COMMAND: Record<Probe['capability'], string> = { trace: 'trace --remote', deployed: 'deployed', memory: 'memory' };
+const CAPABILITY_SCOPE: Record<Probe['capability'], string> = { trace: 'workers-observability.read', deployed: 'workers-scripts.read', memory: MEMORY_SCOPE };
+
+function when(ms: number | null): string {
+  return ms === null ? 'unknown' : iso(ms);
+}
 
 export function formatConnection(view: ConnectionView, surface: Surface = CLI): string {
   if (!view.connected) {
+    const notes = view.notes.map((note) => `note: ${clip(note, 600)}\n`).join('');
     return surface.kind === 'cli'
-      ? `Not connected to Cloudflare.\n\n${formatConnectGuide()}`
-      : 'Not connected to Cloudflare. The user can connect a read-only API token with `bb think connect --token-stdin` in their own terminal.\n';
+      ? `Not connected to Cloudflare.\n${notes}\n${formatConnectGuide()}`
+      : `Not connected to Cloudflare. The user can sign in with \`${LOGIN_COMMAND}\` in their own terminal (or, for CI, store an API token with \`bb think connect --token-stdin\`).\n`;
   }
-  const lines = [`Cloudflare account: ${accountLabel(view.accountId, view.accountName)}`];
+  const method = view.method === 'login' ? 'Cloudflare login (OAuth)' : 'API token';
+  const stored = [view.stored.login ? 'login' : null, view.stored.token ? 'API token' : null].filter(Boolean).join(' + ');
+  const lines = [
+    `Cloudflare account: ${accountLabel(view.accountId, view.accountName)}`,
+    `Using: ${method} · stored: ${stored || 'nothing'} · preferred: ${view.preferred}`,
+  ];
+  const login = view.login;
+  if (login) {
+    lines.push(`Login: ${login.state}${login.identity ? ` as ${login.identity}` : ''}${login.detail ? `\n  ${clip(login.detail, 600)}` : ''}`);
+    lines.push(`  scopes granted: ${login.scopes.length > 0 ? login.scopes.join(' ') : '(none reported)'}`);
+    lines.push(`  access token expires ${when(login.accessExpiresAt)} (refreshed automatically) · login expires ${iso(login.loginExpiresAt)}`);
+    lines.push(`  OAuth client ${login.client}`);
+  }
   const token = view.token;
   if (token) {
     const kind = token.verifiedAs ? `${token.verifiedAs} token` : `${view.tokenKind ?? 'unknown'} token`;
     const expiry = token.expiresOn ? `, expires ${token.expiresOn}` : '';
     lines.push(`Token: ${token.state} (${kind}${expiry})${token.detail ? `\n  ${clip(token.detail, 600)}` : ''}`);
   }
-  lines.push(`Stored as a secret on ${view.scope}. The token is never shown.`);
+  lines.push(`Stored as a secret on ${view.scope}. Tokens are never shown.`);
   if (view.capabilities) {
-    lines.push('', 'Capabilities (one read per command; Cloudflare has no API that lists a token\'s permissions):');
+    const why = view.method === 'login'
+      ? 'Capabilities (one read per command):'
+      : 'Capabilities (one read per command; Cloudflare has no API that lists a token\'s permissions):';
+    lines.push('', why);
     for (const probe of view.capabilities) {
-      const need = probe.state === 'granted' ? '' : ` · ${clip(probe.detail, 200)} · needs ${probe.permission}`;
+      const needs = view.method === 'login' ? `scope ${CAPABILITY_SCOPE[probe.capability]}` : probe.permission;
+      const need = probe.state === 'granted' ? '' : ` · ${clip(probe.detail, 200)} · needs ${needs}`;
       lines.push(`  ${CAPABILITY_COMMAND[probe.capability].padEnd(14)} ${PROBE_LABEL[probe.state]}${need}`);
     }
   }

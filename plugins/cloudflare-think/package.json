@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-cloudflare-think",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -11,7 +11,8 @@
     "cf-cli",
     "wrangler",
     "observability",
-    "agent-memory"
+    "agent-memory",
+    "oauth"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -19,7 +20,7 @@
   },
   "bb": {
     "name": "Cloudflare Think",
-    "description": "Check Cloudflare Think agent projects, read local agent state and traces, and inspect deployed agents and Agent Memory with an API token.",
+    "description": "Check Cloudflare Think agent projects, read local agent state and traces, and inspect deployed agents and Agent Memory after signing in to Cloudflare (or with an API token).",
     "branding": {
       "icon": "Brain"
     },
