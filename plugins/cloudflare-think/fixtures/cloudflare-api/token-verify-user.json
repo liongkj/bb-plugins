@@ -1,0 +1,12 @@
+{
+  "_source": "https://developers.cloudflare.com/api/user/tokens/methods/verify/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "id": "ed17574386854bf78a67040be0a770b0",
+    "status": "active",
+    "expires_on": "2027-01-01T00:00:00Z",
+    "not_before": "2026-01-01T00:00:00Z"
+  }
+}

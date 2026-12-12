@@ -1,0 +1,11 @@
+{
+	"name": "bad-framework",
+	"main": "src/server.ts",
+	"compatibility_date": "2026-12-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [{ "class_name": "ThinkAgent_Chat", "name": "Chat" }]
+	},
+	"migrations": [{ "new_sqlite_classes": ["ThinkAgent_Chat"], "tag": "v1" }],
+	"observability": { "traces": { "enabled": true } }
+}

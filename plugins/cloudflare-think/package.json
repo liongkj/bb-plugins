@@ -1,0 +1,36 @@
+{
+  "name": "bb-plugin-cloudflare-think",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255 <0.7.0"
+  },
+  "bb": {
+    "name": "Cloudflare Think",
+    "description": "Develop Cloudflare Project Think agents: project doctor, local agent state and trace inspection, and version-pinned Think docs.",
+    "branding": {
+      "icon": "Brain"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test *.test.ts",
+    "build": "bb plugin build",
+    "refresh-docs": "tsx scripts/refresh-docs.ts"
+  }
+}

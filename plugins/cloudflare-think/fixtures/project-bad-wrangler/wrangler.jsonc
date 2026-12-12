@@ -1,0 +1,19 @@
+// Comments and trailing commas are allowed in JSONC.
+{
+	"name": "bad-wrangler",
+	"main": "src/server.ts",
+	/* no compatibility_date, no nodejs_compat */
+	"compatibility_flags": [],
+	"durable_objects": {
+		"bindings": [
+			{ "class_name": "Unmigrated", "name": "Unmigrated" },
+			{ "class_name": "KvBacked", "name": "KvBacked" },
+			{ "class_name": "Ghost", "name": "Ghost" },
+			{ "class_name": "Renamed", "name": "Renamed" },
+		],
+	},
+	"migrations": [
+		{ "tag": "v1", "new_classes": ["KvBacked"], "new_sqlite_classes": ["OldName"] },
+		{ "tag": "v2", "renamed_classes": [{ "from": "OldName", "to": "Renamed" }] },
+	],
+}
