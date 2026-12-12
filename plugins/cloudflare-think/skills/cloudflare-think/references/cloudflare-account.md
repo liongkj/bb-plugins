@@ -1,11 +1,47 @@
 # Connecting a Cloudflare account
 
-Hand-written for the cloudflare-think plugin. Every remote contract here comes from the Cloudflare OpenAPI schema (4.0.0) and docs and is **UNVERIFIED-LIVE**: no Cloudflare account was available when the plugin was built, so the plugin was tested only against mocked responses.
+Hand-written for the cloudflare-think plugin. Every remote contract here comes from the Cloudflare OpenAPI schema (4.0.0), Cloudflare's docs and the source of github.com/cloudflare/mcp, and is **UNVERIFIED-LIVE**: no Cloudflare login was approved and no account was available when the plugin was built, so the plugin was tested only against mocked servers.
 
-There are two independent ways to connect:
+Ways to connect the plugin's remote commands (`bb think trace --remote`, `bb think deployed`, `bb think memory …` and the agent tools `think_remote_trace`, `think_deployed` and `think_memory_recall`):
 
-- **A. A plugin-owned API token.** Powers `bb think trace --remote`, `bb think deployed`, `bb think memory …` and the agent tools `think_remote_trace`, `think_deployed` and `think_memory_recall`.
-- **B. Cloudflare's official remote MCP servers.** Uses OAuth through bb's MCP gateway and gives agents the whole Cloudflare API as MCP tools.
+- **Login (recommended).** `bb think login`: OAuth sign-in to Cloudflare's API MCP server. Requests run through that server.
+- **A. A plugin-owned API token** (CI, headless). Requests go straight to api.cloudflare.com.
+
+Separately, **B. Cloudflare's official remote MCP servers** can be added to bb itself so agents get the whole Cloudflare API as MCP tools.
+
+## Login
+
+The user runs, in their own terminal:
+
+```sh
+bb think login                 # prints a Cloudflare link (valid 10 minutes, single use)
+```
+
+They open the link, sign in and approve. Cloudflare sends the browser to `http://127.0.0.1:8976/cloudflare-think/callback?code=…&state=…`; that page does not load, which is expected. They copy the whole address and run:
+
+```sh
+bb think login --code '<the address>'
+pbpaste | bb think login --code-stdin    # keeps it out of shell history
+```
+
+The bare code also works. The plugin checks the `state` against the pending attempt, exchanges the code with the PKCE verifier, stores the login as a secret setting, picks the account (the only one, the stored one, or `--account <id>`) and prints the status.
+
+| Scope | Commands |
+| --- | --- |
+| `offline_access`, `user:read`, `account:read` | always (refresh, identity, account list) |
+| `workers-observability.read` | `trace --remote`, `think_remote_trace` |
+| `workers-scripts.read` | `deployed`, `think_deployed` |
+| `agent-memory.write` | `memory …`, `think_memory_recall`; only with `bb think login --memory`. There is no read-only Agent Memory scope; the plugin never writes. |
+
+- Cloudflare's consent page can untick scopes. `connect status` shows what was granted, and a command whose scope is missing says which scope and how to log in again with it (`bb think login --scopes '<scopes>'` or `--memory`).
+- Access tokens last an hour and refresh automatically; refresh tokens rotate on each use. The login lasts 30 days. When it expires or is revoked, commands say "Run `bb think login` again".
+- `bb think login --account <id>` changes the account of an existing login. `bb think login --reregister` registers a new OAuth client if Cloudflare reports the cached one invalid.
+- `bb think logout` revokes the login at Cloudflare and deletes it.
+- With a login, the plugin calls the MCP server's `execute` tool with `cloudflare.request(…)`; it never sends the login's token to api.cloudflare.com (the token is only valid at the MCP server). Errors keep the codes listed under Errors below.
+- When both a login and a token are stored, the login is used unless `bb plugin config cloudflare-think set preferredAuth token`.
+- There is no automatic callback: the plugin cannot rely on a bb URL the browser can reach, so the address is pasted (DECISIONS.md #30).
+
+**Agents must never ask for the code, the redirect address or a token in chat**, and must never approve the sign-in for the user.
 
 ## A. API token
 
@@ -122,11 +158,12 @@ Errors come back as `PluginCliError` codes, or as tool error text starting with 
 
 | Code | Meaning |
 | --- | --- |
-| `not_connected` | No token stored |
+| `not_connected` | No login or token stored |
+| `cloudflare_bad_request` (login) | A pasted address from another attempt, an expired or used attempt, a cancelled consent, or a bogus code. Run `bb think login` again. |
 | `account_required` | No account id stored |
 | `token_required` | `connect` without a token |
-| `cloudflare_unauthorized` | 401: invalid, expired or revoked token. Code 1000 means the wrong token type for the endpoint. |
-| `cloudflare_forbidden` | 403: the hint names the missing permission |
+| `cloudflare_unauthorized` | 401: invalid, expired or revoked token. Code 1000 means the wrong token type for the endpoint. With a login: it expired or was revoked; run `bb think login` again. |
+| `cloudflare_forbidden` | 403: the hint names the missing permission (or, with a login, the missing scope) |
 | `cloudflare_not_found` | 404 |
 | `cloudflare_rate_limited` | 429 |
 | `cloudflare_unavailable` | 5xx |

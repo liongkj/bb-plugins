@@ -6,7 +6,9 @@ import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { BbPluginApi, ExperimentalPluginMcpServer, PluginAgentConfigurationContext, PluginCliRegistration, StandardSchemaV1 } from '@get-bb/plugin-sdk';
 import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/host';
+import { createHash } from 'node:crypto';
 import type { FetchLike } from './cloudflare.js';
+import { fakeCloudflareMcp, SECRET_MARK, type ExecuteOutcome, type ExecuteRequest } from './fake-cloudflare-mcp.js';
 import hostEntry, { resolveTarget as resolveHostTarget, TargetError } from './host.js';
 import plugin, { createPlugin } from './server.js';
 
@@ -25,7 +27,7 @@ function makeWorkspace() {
   return { base, env: join(base, 'env'), project, outside: join(base, 'outside') };
 }
 
-type Descriptor = { type: 'string' | 'boolean' | 'number'; default?: unknown; experimental_schema?: StandardSchemaV1 };
+type Descriptor = { type: 'string' | 'boolean' | 'number' | 'select'; options?: string[]; secret?: boolean; default?: unknown; experimental_schema?: StandardSchemaV1 };
 const cleanups: (() => Promise<void>)[] = [];
 type McpProvider = (context: PluginAgentConfigurationContext) => readonly ExperimentalPluginMcpServer[] | null;
 
@@ -35,8 +37,9 @@ type McpProvider = (context: PluginAgentConfigurationContext) => readonly Experi
  * cron-parser, which this plugin does not install; the server-side fake below stays minimal and
  * validates settings like bb does (type, then experimental_schema).
  */
-function makeBb(envPath: string, options: { environmentId?: string | null; fetch?: FetchLike; settings?: Record<string, unknown>; now?: number } = {}) {
+function makeBb(envPath: string, options: { environmentId?: string | null; fetch?: FetchLike; settings?: Record<string, unknown>; now?: number | (() => number) } = {}) {
   const stored: Record<string, unknown> = { ...options.settings };
+  const kv = new Map<string, unknown>();
   let cli: PluginCliRegistration | null = null;
   let mcpProvider: McpProvider | null = null;
   const tools = new Map<string, Tool>();
@@ -59,6 +62,14 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
       }),
     },
     cli: { register: (registration: PluginCliRegistration) => { cli = registration; } },
+    storage: {
+      kv: {
+        get: async (key: string) => structuredClone(kv.get(key)),
+        set: async (key: string, value: unknown) => { kv.set(key, JSON.parse(JSON.stringify(value))); },
+        delete: async (key: string) => { kv.delete(key); },
+        list: async (prefix = '') => [...kv.keys()].filter((key) => key.startsWith(prefix)),
+      },
+    },
     agents: {
       registerTool: (tool: Tool) => { tools.set(tool.name, tool); },
       experimental_contributeMcpServers: (provider: McpProvider) => {
@@ -76,7 +87,9 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
               const descriptor = descriptors[key];
               assert.ok(descriptor, `undefined setting ${key}`);
               if (value === null) continue;
-              assert.equal(typeof value, descriptor.type, `setting ${key} must be a ${descriptor.type}`);
+              if (descriptor.type === 'select') assert.ok(descriptor.options?.includes(value as string), `setting ${key} must be one of ${descriptor.options}`);
+              else assert.equal(typeof value, descriptor.type, `setting ${key} must be a ${descriptor.type}`);
+              if (descriptor.secret) assert.ok(!String(value).includes('\n'), `secret setting ${key} must be one line`);
               const checked = descriptor.experimental_schema?.['~standard'].validate(value);
               assert.ok(!(checked instanceof Promise), 'experimental_schema must validate synchronously');
               assert.equal(checked?.issues, undefined, `setting ${key} rejected by its schema`);
@@ -102,12 +115,13 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
       system: { config: async () => ({ primaryHostId: 'host_primary' }) },
     },
   };
-  const factory = options.fetch ? createPlugin({ fetch: options.fetch, sleep: async () => undefined, now: () => options.now ?? Date.now() }) : plugin;
+  const factory = options.fetch ? createPlugin({ fetch: options.fetch, sleep: async () => undefined, now: () => (typeof options.now === 'function' ? options.now() : options.now ?? Date.now()) }) : plugin;
   factory(bb as unknown as BbPluginApi);
   assert.ok(cli, 'cli registered');
   const registration: PluginCliRegistration = cli;
   return {
     stored,
+    kv,
     hostCalls,
     run: (argv: string[], ctx: { cwd?: string; threadId?: string } = {}) => Promise.resolve(registration.run(argv, ctx)),
     tool: async (name: string, args: unknown) => {
@@ -452,16 +466,19 @@ test('without a connection, remote commands and tools refuse cleanly and make no
     assert.equal(result.exitCode, 1, argv.join(' '));
     const error = JSON.parse(result.stdout ?? '').error;
     assert.equal(error.code, 'not_connected', argv.join(' '));
-    assert.match(error.hint, /bb think connect --token-stdin/);
+    assert.match(error.hint, /^[^]*?bb think login[^]*bb think connect --token-stdin/);
   }
   for (const [name, args] of [['think_remote_trace', {}], ['think_deployed', {}], ['think_memory_recall', { namespace: 'n', profile: 'p', query: 'q' }]] as const) {
     await assert.rejects(bb.tool(name, args), (error: Error) => {
-      assert.match(error.message, /Cloudflare is not connected.*Never ask for the token in chat/);
+      assert.match(error.message, /Cloudflare is not connected.*Ask the user to run `bb think login`.*Never ask for the code, the address or a token in chat/);
       return true;
     });
   }
   const disconnect = await bb.run(['disconnect']);
-  assert.match(disconnect.stdout ?? '', /Not connected; nothing to remove/);
+  assert.match(disconnect.stdout ?? '', /No API token is stored; nothing to remove/);
+  const logout = await bb.run(['logout']);
+  assert.equal(logout.exitCode, 0);
+  assert.match(logout.stdout ?? '', /Not logged in; nothing to remove/);
   assert.equal(calls.length, 0);
   const local = await bb.run(['trace', '--worker', 'x']);
   assert.equal(local.exitCode, 1, '--worker needs --remote');
@@ -602,4 +619,231 @@ test('an empty remote trace window explains the cf observability opt-in', async 
   assert.match(note, /cloudflare\.config\.ts: `worker\.observability: \{ traces: \{ enabled: true \} \}`, then `cf deploy`/);
   assert.match(note, /observability\.agents\.enabled = true.*UNVERIFIED under cf/);
   assert.match(note, /cf observability tail --worker <name>/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// bb think login / logout against a fake mcp.cloudflare.com
+
+const oneAccount = { success: true, errors: [], messages: [], result: [{ id: ACCOUNT, name: 'Acme Prod' }], result_info: { page: 1, per_page: 50, count: 1, total_count: 1, total_pages: 1 } };
+
+function loginRoutes(request: ExecuteRequest): ExecuteOutcome | undefined {
+  if (request.method === 'GET' && request.path === '/accounts') return { envelope: oneAccount };
+  if (request.path === `${accountPath}/workers/observability/agents/traces`) return { envelope: cfFixture('agent-traces-list.json') };
+  if (request.path === `${accountPath}/workers/observability/agents/traces/4bf92f3577b34da6a3ce929d0e0e4736/events`) return { envelope: cfFixture('agent-trace-events.json') };
+  if (request.path === `${accountPath}/workers/durable_objects/namespaces`) {
+    return { error: { message: 'Cloudflare API error: 403 Authentication error', apiStatus: 403, missingScope: 'workers-scripts.read' } };
+  }
+  if (request.path === `${accountPath}/agent-memory/namespaces`) return { error: { message: 'Cloudflare API error: 404 Not found', apiStatus: 404 } };
+  return undefined;
+}
+
+function noSecret(...texts: (string | undefined)[]) {
+  for (const text of texts) assert.ok(!(text ?? '').includes(SECRET_MARK), `a token or code leaked: ${clipForAssert(text)}`);
+}
+
+function clipForAssert(text: string | undefined): string {
+  const at = (text ?? '').indexOf(SECRET_MARK);
+  return (text ?? '').slice(Math.max(0, at - 60), at + 40);
+}
+
+async function loggedIn(options: { sse?: boolean; clock?: { now: number } } = {}) {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes, sse: options.sse });
+  const clock = options.clock ?? { now: NOW };
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: () => clock.now });
+  const start = await bb.run(['login', '--json']);
+  assert.equal(start.exitCode, 0, start.stdout);
+  const { authorizeUrl } = JSON.parse(start.stdout ?? '');
+  const approved = fake.approve(authorizeUrl);
+  const finish = await bb.run(['login', '--code', approved.redirect]);
+  return { fake, bb, clock, start, finish, approved };
+}
+
+test('login prints an authorize link with PKCE S256 and the minimal read scopes; nothing secret is stored outside the secret setting', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: NOW });
+  const human = await bb.run(['login']);
+  assert.equal(human.exitCode, 0, human.stderr);
+  const out = human.stdout ?? '';
+  assert.match(out, /^Sign in to Cloudflare:/);
+  assert.match(out, /https:\/\/mcp\.cloudflare\.com\/authorize\?/);
+  assert.match(out, /bb think login --code '<the address Cloudflare sent you to>'/);
+  assert.match(out, /--code-stdin/);
+  assert.match(out, /Registered this bb server as a public OAuth client/);
+  const url = new URL(/https:\/\/mcp\.cloudflare\.com\/authorize\?\S+/.exec(out)![0]);
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(url.searchParams.get('scope'), 'offline_access user:read account:read workers-observability.read workers-scripts.read');
+  assert.equal(url.searchParams.get('redirect_uri'), 'http://127.0.0.1:8976/cloudflare-think/callback');
+  const pending = bb.kv.get('oauth:pending') as { verifier: string; state: string };
+  assert.equal(url.searchParams.get('state'), pending.state);
+  assert.equal(url.searchParams.get('code_challenge'), createHash('sha256').update(pending.verifier).digest('base64url'));
+  assert.ok(!out.includes(pending.verifier), 'the verifier is never printed');
+
+  const memory = JSON.parse((await bb.run(['login', '--memory', '--json'])).stdout ?? '');
+  assert.ok(memory.scopes.includes('agent-memory.write'));
+  const custom = JSON.parse((await bb.run(['login', '--scopes', 'workers-scripts.read', '--json'])).stdout ?? '');
+  assert.deepEqual(custom.scopes, ['offline_access', 'user:read', 'account:read', 'workers-scripts.read']);
+  assert.equal(fake.log.filter((e) => e.endpoint === '/register').length, 1, 'DCR once, then cached');
+  assert.equal(bb.stored.oauthGrant, undefined, 'no grant before the code is pasted');
+});
+
+test('login --code with the pasted URL exchanges the code, picks the only account and reports scopes and expiry; tokens never leak', async () => {
+  const { fake, bb, finish } = await loggedIn();
+  assert.equal(finish.exitCode, 0, finish.stdout);
+  const out = finish.stdout ?? '';
+  assert.match(out, /^Logged in to Cloudflare\.\nCloudflare account: Acme Prod \(023e105f4ecef8ad9ca31a8372d0c353\)/);
+  assert.match(out, /Using: Cloudflare login \(OAuth\) · stored: login · preferred: login/);
+  assert.match(out, /Login: active as dev@example\.com/);
+  assert.match(out, /scopes granted: offline_access user:read account:read workers-observability\.read workers-scripts\.read/);
+  assert.match(out, /access token expires 2025-12-12T10:00:05\.000Z \(refreshed automatically\) · login expires 2026-01-11T09:00:05\.000Z/);
+  assert.match(out, /trace --remote +yes/);
+  assert.match(out, /deployed +NO \(denied\) · HTTP 403 · needs scope workers-scripts\.read/);
+  assert.equal(bb.stored.accountId, ACCOUNT);
+  assert.equal(bb.kv.has('oauth:pending'), false, 'single use');
+  noSecret(out, JSON.stringify([...bb.kv.values()]));
+  assert.ok(String(bb.stored.oauthGrant).includes(SECRET_MARK), 'tokens live only in the secret setting');
+
+  // Every MCP request carries the bearer token and the protocol header; execute gets { code, truncate: false }.
+  const mcpCalls = fake.log.filter((e) => e.endpoint === '/mcp');
+  assert.ok(mcpCalls.every((e) => e.headers?.['mcp-protocol-version'] === '2025-06-18' && e.auth?.startsWith('Bearer at')));
+  const execute = mcpCalls.find((e) => e.tool === 'execute')!;
+  assert.deepEqual(Object.keys(execute.args as object).sort(), ['code', 'truncate']);
+  assert.equal(fake.log.filter((e) => e.endpoint !== '/mcp' && e.endpoint !== '/register' && e.endpoint !== '/token').length, 0, 'nothing goes to api.cloudflare.com');
+
+  const status = await bb.run(['connect', 'status', '--json']);
+  assert.equal(status.exitCode, 0);
+  const view = JSON.parse(status.stdout ?? '');
+  assert.equal(view.method, 'login');
+  assert.equal(view.login.state, 'active');
+  assert.equal(view.login.client, 'clie…');
+  assert.deepEqual(view.stored, { login: true, token: false });
+  noSecret(status.stdout);
+
+  const trace = await bb.run(['trace', '--remote', '--worker', 'think-app', '--since', '2h']);
+  assert.equal(trace.exitCode, 0, trace.stdout);
+  assert.match(trace.stdout ?? '', /^Deployed Think turns · Cloudflare account Acme Prod/);
+  const tool = await bb.tool('think_remote_trace', { worker: 'think-app', since: '2h' });
+  noSecret(trace.stdout, JSON.stringify(tool));
+
+  const deployed = await bb.run(['deployed', '--json']);
+  assert.equal(deployed.exitCode, 1);
+  const error = JSON.parse(deployed.stdout ?? '').error;
+  assert.match(`${error.message} ${error.hint}`, /workers-scripts\.read/);
+  assert.match(error.hint, /bb think login/);
+  noSecret(deployed.stdout);
+});
+
+test('a bare pasted code works over SSE replies; the stdin form takes the same input', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes, sse: true });
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: NOW });
+  const { authorizeUrl } = JSON.parse((await bb.run(['login', '--json'])).stdout ?? '');
+  const { code } = fake.approve(authorizeUrl);
+  const finish = await bb.run(['login', '--code', code, '--json']);
+  assert.equal(finish.exitCode, 0, finish.stdout);
+  const view = JSON.parse(finish.stdout ?? '');
+  assert.equal(view.accountId, ACCOUNT);
+  assert.equal(view.login.identity, 'dev@example.com');
+  noSecret(finish.stdout);
+});
+
+test('a URL from another attempt, a bogus code, or no pending login are refused cleanly without leaking the code', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: NOW });
+  const none = await bb.run(['login', '--code', 'bogus-code-SECRETsecret', '--json']);
+  assert.equal(none.exitCode, 1);
+  const noneError = JSON.parse(none.stdout ?? '').error;
+  assert.match(noneError.message, /no login is waiting for a code/);
+  assert.match(noneError.hint, /bb think login/);
+  noSecret(none.stdout);
+
+  const first = JSON.parse((await bb.run(['login', '--json'])).stdout ?? '');
+  const pendingBefore = JSON.stringify(bb.kv.get('oauth:pending'));
+  const empty = await bb.run(['login', '--code', '  ', '--json']);
+  assert.equal(empty.exitCode, 1, 'an empty paste is an error, not a new attempt');
+  assert.equal(JSON.stringify(bb.kv.get('oauth:pending')), pendingBefore, 'the pending attempt survives an empty paste');
+  const noState = await bb.run(['login', '--code', 'http://127.0.0.1:8976/cloudflare-think/callback?code=abcdefgh-SECRETsecret', '--json']);
+  assert.match(JSON.parse(noState.stdout ?? '').error.message, /no state parameter/);
+  noSecret(noState.stdout);
+  const old = fake.approve(first.authorizeUrl);
+  await bb.run(['login', '--json']);
+  const mismatch = await bb.run(['login', '--code', old.redirect, '--json']);
+  assert.equal(mismatch.exitCode, 1);
+  assert.match(JSON.parse(mismatch.stdout ?? '').error.message, /different login attempt \(state mismatch\)/);
+  noSecret(mismatch.stdout);
+
+  const bogus = await bb.run(['login', '--code', 'bogus-SECRETsecret-code']);
+  assert.equal(bogus.exitCode, 1);
+  assert.match(bogus.stderr ?? bogus.stdout ?? '', /code exchange refused: invalid_grant/);
+  noSecret(bogus.stdout, bogus.stderr);
+  assert.equal(bb.stored.oauthGrant, undefined);
+
+  const denied = await bb.run(['login', '--json']);
+  const state = new URL(JSON.parse(denied.stdout ?? '').authorizeUrl).searchParams.get('state');
+  const cancel = await bb.run(['login', '--code', `http://127.0.0.1:8976/cloudflare-think/callback?error=access_denied&state=${state}`, '--json']);
+  assert.match(JSON.parse(cancel.stdout ?? '').error.message, /cancelled on Cloudflare's consent page/);
+  assert.equal(bb.kv.has('oauth:pending'), false);
+});
+
+test('an access token the server rejects is refreshed once and the refresh token rotates; an expired login asks for bb think login', async () => {
+  const { fake, bb } = await loggedIn();
+  const before = JSON.parse(String(bb.stored.oauthGrant));
+  fake.expireAccess();
+  const trace = await bb.run(['trace', '--remote', '--worker', 'think-app', '--since', '2h']);
+  assert.equal(trace.exitCode, 0, trace.stdout);
+  const after = JSON.parse(String(bb.stored.oauthGrant));
+  assert.notEqual(after.accessToken, before.accessToken);
+  assert.notEqual(after.refreshToken, before.refreshToken);
+  assert.equal(fake.log.filter((e) => e.form?.grant_type === 'refresh_token').length, 1);
+
+  fake.revokeAll();
+  const dead = await bb.run(['deployed', '--json']);
+  assert.equal(dead.exitCode, 1);
+  const error = JSON.parse(dead.stdout ?? '').error;
+  assert.match(error.hint, /Run `bb think login` again|bb think login/);
+  noSecret(dead.stdout);
+  assert.equal(bb.stored.oauthGrant, undefined, 'a dead grant is cleared');
+  await assert.rejects(bb.tool('think_deployed', {}), /not_connected: .*bb think login/);
+});
+
+test('the access token is refreshed before it expires (no 401 round trip)', async () => {
+  const clock = { now: NOW };
+  const { fake, bb } = await loggedIn({ clock });
+  clock.now += 3600_000;
+  const status = await bb.run(['connect', 'status', '--json']);
+  assert.equal(status.exitCode, 0, status.stdout);
+  assert.equal(fake.log.filter((e) => e.form?.grant_type === 'refresh_token').length, 1);
+  assert.equal(fake.log.filter((e) => e.endpoint === '/mcp' && e.auth === `Bearer ${fake.issued[0]!.access}` && fake.log.indexOf(e) > fake.log.findIndex((x) => x.form?.grant_type === 'refresh_token')).length, 0);
+});
+
+test('logout revokes the grant at Cloudflare and clears it; the token method remains independent', async () => {
+  const { fake, bb } = await loggedIn();
+  const out = await bb.run(['logout']);
+  assert.equal(out.exitCode, 0);
+  assert.match(out.stdout ?? '', /^Logged out: the login was revoked at Cloudflare and deleted from this bb server\./);
+  assert.deepEqual(fake.log.filter((e) => e.form?.token).map((e) => e.form?.token_type_hint), ['refresh_token', 'access_token']);
+  assert.ok(fake.issued.every((g) => g.revoked));
+  assert.equal(bb.stored.oauthGrant, undefined);
+  assert.equal(bb.stored.accountId, undefined, 'no credential left, so the account goes too');
+  noSecret(out.stdout);
+  const status = await bb.run(['connect', 'status']);
+  assert.match(status.stdout ?? '', /^Not connected to Cloudflare\./);
+});
+
+test('with both stored, the login is used unless preferredAuth is token', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const api = mockFetch({ ...probeRoutes(), [`GET ${accountPath}/tokens/verify`]: [{ body: cfFixture('token-verify-account.json') }] });
+  const fetch: FetchLike = (input, init) => (new URL(input).hostname === 'mcp.cloudflare.com' ? fake.fetch(input, init) : api.fetch(input, init));
+  const bb = makeBb('/nowhere', { fetch, now: NOW, settings: { apiToken: TOKEN, accountId: ACCOUNT, accountName: 'Acme Prod' } });
+  const { authorizeUrl } = JSON.parse((await bb.run(['login', '--json'])).stdout ?? '');
+  const finish = await bb.run(['login', '--code', fake.approve(authorizeUrl).redirect, '--json']);
+  assert.equal(JSON.parse(finish.stdout ?? '').method, 'login');
+  assert.equal(api.calls.length, 0, 'the token is not used while the login is preferred');
+  await bb.setSettings({ preferredAuth: 'token' });
+  const status = JSON.parse((await bb.run(['connect', 'status', '--json'])).stdout ?? '');
+  assert.equal(status.method, 'token');
+  assert.deepEqual(status.stored, { login: true, token: true });
+  assert.ok(api.calls.length > 0);
+  noLeak(JSON.stringify(status));
+  const disconnect = await bb.run(['disconnect']);
+  assert.match(disconnect.stdout ?? '', /The Cloudflare login is still stored and in use/);
+  assert.equal(bb.stored.accountId, ACCOUNT, 'the login keeps the account');
 });

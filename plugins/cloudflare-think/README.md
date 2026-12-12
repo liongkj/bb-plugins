@@ -6,7 +6,8 @@ state and traces that the dev server writes, and ships version-pinned Think
 docs as an agent skill.
 
 It can also connect a Cloudflare account to read deployed agents: remote turn
-traces, Durable Object namespaces that host agents, and Agent Memory (see
+traces, Durable Object namespaces that host agents, and Agent Memory. Sign in
+with `bb think login`, or store an API token for CI (see
 [Cloudflare account](#cloudflare-account)).
 
 ## Projects: `cf` first, Wrangler as legacy
@@ -71,9 +72,10 @@ whether they appear without it is unverified.
   for `node:sqlite`.
 - A Think project run with `cf dev` (or a legacy `wrangler dev`) for `state`
   and `trace`.
-- Optional, for deployed agents: a Cloudflare account and an API token. Agent
-  Memory needs an account in the private beta and a token with Agent Memory
-  Write.
+- Optional, for deployed agents: a Cloudflare account, and either a login
+  (`bb think login`) or an API token. Agent Memory needs an account in the
+  private beta and the `agent-memory.write` scope (or a token with Agent Memory
+  Write).
 
 ## Install
 
@@ -104,6 +106,9 @@ bb think memory list <namespace> <profile> [--session <id>] [--type <type>] [--l
 bb think memory get <namespace> <profile> <id>
 bb think memory recall <namespace> <profile> <question…> [--thinking low|medium|high] [--length short|medium|long]
 bb think memory summary <namespace> <profile> [--session <id>]
+bb think login [--memory] [--scopes '<scope …>'] [--account <account id>] [--reregister]
+bb think login --code '<address>' | --code-stdin [--account <account id>]
+bb think logout
 bb think connect --token-stdin [--account <account id>]
 bb think connect status
 bb think connect --mcp
@@ -149,8 +154,9 @@ there is one) with exit code 1.
 All six tools are always offered to agents. Until the user connects Cloudflare,
 `think_remote_trace`, `think_deployed` and `think_memory_recall` make no
 request and fail with `not_connected:` plus instructions for the user to run
-`bb think connect --token-stdin` in their own terminal. They never ask for the
-token in chat.
+`bb think login` in their own terminal (or, for CI, `bb think connect
+--token-stdin`). They never ask for a code, a redirect address or a token in
+chat.
 
 The `cloudflare-think` skill is added to agent threads. It links the reference
 pages under `skills/cloudflare-think/references/`.
@@ -159,16 +165,58 @@ pages under `skills/cloudflare-think/references/`.
 
 | Setting | Meaning |
 | --- | --- |
+| `oauthGrant` | Secret. The login's access and refresh tokens (one line of JSON), set by `login --code` and refresh, deleted by `logout` |
 | `apiToken` | Secret. The Cloudflare API token, set by `connect --token-stdin` and deleted by `disconnect` |
-| `accountId` | 32 hex characters, set by `connect` |
-| `accountName` | Display only, set by `connect` |
+| `preferredAuth` | `login` (default) or `token`: which credential remote commands use when both are stored |
+| `accountId` | 32 hex characters, set by `login` or `connect` and shared by both |
+| `accountName` | Display only, set by `login` or `connect` |
 | `docsMcp` | Boolean, default on. Adds the sign-in-free Cloudflare docs MCP servers to agent sessions |
 
 ## Cloudflare account
 
+### Sign in (recommended)
+
+```sh
+bb think login            # prints a Cloudflare link; add --memory for Agent Memory
+# open it, approve; the browser lands on http://127.0.0.1:8976/cloudflare-think/callback?code=…
+# that page does not load. Copy the whole address and paste it:
+bb think login --code '<the address>'     # or: pbpaste | bb think login --code-stdin
+bb think connect status   # method, account, granted scopes, expiry, what works
+bb think logout           # revokes the login at Cloudflare and deletes it
+```
+
+The login is an OAuth grant for Cloudflare's API MCP server
+(`https://mcp.cloudflare.com`). The plugin registers itself there once as a
+public client (Dynamic Client Registration, no client secret), uses PKCE S256
+and a `state` check, and asks for these scopes:
+
+| Scope | Used by |
+| --- | --- |
+| `offline_access`, `user:read`, `account:read` | always: refresh, `connect status`, picking the account |
+| `workers-observability.read` | `trace --remote` |
+| `workers-scripts.read` | `deployed` |
+| `agent-memory.write` | `memory …`, only with `--memory` (Cloudflare has no read-only Agent Memory scope) |
+
+Cloudflare's consent page lets you untick scopes; the plugin records what was
+granted, and a command whose scope is missing names it. `--scopes` replaces the
+optional scopes (the first three are always added). The link is valid for 10
+minutes and works once; a newer `bb think login` replaces it. A pasted address
+must carry the `state` of the latest attempt; `--code` also accepts the bare
+code. Access tokens
+last an hour and are refreshed automatically (refresh tokens rotate on every
+use); the login lasts 30 days, then `bb think login` again.
+
+The login's tokens are valid only at the MCP server, so remote commands run
+through its `execute` tool (`cloudflare.request(...)`), not straight against
+api.cloudflare.com. Why the address is pasted rather than caught automatically:
+see DECISIONS.md (decision 30).
+
+### API token (CI and headless servers)
+
 ```sh
 printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin [--account <account id>]
 bb think connect status
+bb think disconnect
 ```
 
 Create a read-only, account-scoped token at
@@ -182,13 +230,20 @@ permissions; any one of the listed options is enough:
 | `deployed` | Account › Workers Scripts › Read, or Workers Metadata Read-Only |
 | `memory …` | Account › Agent Memory › Write. Cloudflare defines no read-only Agent Memory permission, and the account must be in the private beta. |
 
-The token is a secret plugin setting: a 0600 file on the bb server. It is never
+When both a login and a token are stored, the login is used unless
+`bb plugin config cloudflare-think set preferredAuth token`. `disconnect`
+removes only the token and `logout` only the login.
+
+### Where credentials live
+
+Both are secret plugin settings: a 0600 file on the bb server. They are never
 stored in bb.db and never sent to hosts, the app, logs, CLI output or agent
 tool output. Cloudflare is called from the plugin server only. There is one
-token per bb server, shared by every user and thread, so use a read-only
-token for a single account. It is separate from `cf`'s own login
-(`cf auth login`) and from the `CLOUDFLARE_API_TOKEN` that `cf` and Wrangler
-read.
+connection per bb server, shared by every user and thread, so keep it
+read-only and single-account. The pending login (PKCE verifier and state, 10
+minutes) and the public client id live in the plugin's key-value storage. All
+of this is separate from `cf`'s own login (`cf auth login`) and from the
+`CLOUDFLARE_API_TOKEN` that `cf` and Wrangler read.
 
 `trace --remote` reads the Workers Observability agent traces API (beta), and
 traces are kept for 7 days. The Worker needs traces enabled: in

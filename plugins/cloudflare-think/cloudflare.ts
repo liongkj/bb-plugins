@@ -22,8 +22,30 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
+/** One HTTP exchange with the Cloudflare API, however it travels (directly, or inside the MCP server's execute tool). */
+export type TransportRequest = { method: 'GET' | 'POST'; path: string; query: URLSearchParams; body?: unknown; signal: AbortSignal };
+export type TransportResponse = { status: number; statusText: string; retryAfter: string | null; text: string };
+
+/**
+ * How requests reach api.cloudflare.com. `token`: an API token in the Authorization header (RestTransport).
+ * `login`: the OAuth login, whose token is only valid at mcp.cloudflare.com/mcp, so requests run through that
+ * server's `execute` tool (mcp-transport.ts). A transport throws CloudflareApiError for its own failures
+ * (login expired, missing scope); a plain Error means a network failure and is retried like one.
+ */
+export interface CloudflareTransport {
+  readonly auth: AuthMethod;
+  readonly tokenKind: TokenKind;
+  send(request: TransportRequest): Promise<TransportResponse>;
+  /** Every credential value to scrub from messages (current access and refresh tokens). */
+  secrets(): string[];
+}
+
+export type AuthMethod = 'token' | 'login';
+
 export type ClientOptions = {
-  token: string;
+  /** An API token (RestTransport), or a ready transport. */
+  token?: string;
+  transport?: CloudflareTransport;
   fetch?: FetchLike;
   baseUrl?: string;
   timeoutMs?: number;
@@ -136,19 +158,21 @@ export type ApiResponse<T, I> = { result: T; resultInfo: I | undefined; status: 
 const TOKEN_PATTERN = /\b(cfut|cfat|cfk|cfoat)_[A-Za-z0-9_-]{8,}/g;
 const BEARER_PATTERN = /Bearer\s+[^\s"',]+/gi;
 
-export function redact(text: string, token: string | undefined): string {
+export function redact(text: string, secrets: string | readonly (string | undefined)[] | undefined): string {
   let out = text;
-  if (token && token.length >= 4) out = out.split(token).join('[redacted]');
+  for (const secret of typeof secrets === 'string' ? [secrets] : secrets ?? []) {
+    if (secret && secret.length >= 4) out = out.split(secret).join('[redacted]');
+  }
   return out.replace(BEARER_PATTERN, 'Bearer [redacted]').replace(TOKEN_PATTERN, '[redacted]');
 }
 
-function clipText(text: string, max = MAX_MESSAGE_CHARS): string {
+export function clipText(text: string, max = MAX_MESSAGE_CHARS): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
 /** Bearer tokens are printable ASCII without spaces; anything else would also break the header. */
-const TOKEN_SHAPE = /^[\x21-\x7e]{20,1024}$/;
+export const TOKEN_SHAPE = /^[\x21-\x7e]{20,1024}$/;
 
 export function tokenKindOf(token: string): TokenKind {
   if (token.startsWith('cfut_')) return 'user';
@@ -215,7 +239,7 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
   return Number.isNaN(date) ? null : Math.max(0, date - now);
 }
 
-function itemsOf(raw: z.infer<typeof errorItem>[], token: string): CloudflareErrorItem[] {
+function itemsOf(raw: z.infer<typeof errorItem>[], token: readonly string[]): CloudflareErrorItem[] {
   return raw.slice(0, MAX_ERRORS_KEPT).map((item) => ({
     code: typeof item.code === 'number' ? item.code : null,
     message: clipText(redact([item.message, item.detail].filter(Boolean).join(': ') || 'unknown error', token)),
@@ -226,7 +250,16 @@ function describe(items: CloudflareErrorItem[]): string {
   return items.map((item) => (item.code === null ? item.message : `${item.message} (code ${item.code})`)).join('; ');
 }
 
-function hintFor(status: number, items: CloudflareErrorItem[], options: { permission?: string; accessHint?: string }): string | undefined {
+export const LOGIN_COMMAND = 'bb think login';
+
+function hintFor(status: number, items: CloudflareErrorItem[], options: { permission?: string; accessHint?: string }, auth: AuthMethod): string | undefined {
+  if (auth === 'login') {
+    if (status === 401) return `Cloudflare rejected the login for this call (expired or revoked at Cloudflare). Run \`${LOGIN_COMMAND}\` again.`;
+    if (status === 403) {
+      const need = options.permission ? `The login lacks the permission for this call; it needs one of: ${options.permission}. ` : 'The login lacks the permission for this call. ';
+      return `${need}${options.accessHint ? `${options.accessHint} ` : ''}Run \`${LOGIN_COMMAND}\` again (add --memory for Agent Memory) and keep that permission selected on Cloudflare's consent page; \`bb think connect status\` shows what the login can do.`;
+    }
+  }
   if (status === 401) {
     const wrongType = items.some((item) => item.code === 1000);
     return wrongType
@@ -239,7 +272,9 @@ function hintFor(status: number, items: CloudflareErrorItem[], options: { permis
     return `${need}${options.accessHint ? `${options.accessHint} ` : ''}Edit the token at ${TOKEN_DASHBOARD_URL}; \`bb think connect status\` shows what it can do.`;
   }
   if (status === 404) return options.accessHint;
-  if (status === 429) return 'Cloudflare rate limit reached (1200 requests per 5 minutes per token, then a 5-minute block). Wait and retry.';
+  if (status === 429) return auth === 'login'
+    ? 'Cloudflare rate limit reached for this login. Wait and retry.'
+    : 'Cloudflare rate limit reached (1200 requests per 5 minutes per token, then a 5-minute block). Wait and retry.';
   return undefined;
 }
 
@@ -253,16 +288,14 @@ function kindFor(status: number): CloudflareErrorKind {
   return 'api';
 }
 
-export class CloudflareClient {
+/** Sends requests with an API token in the Authorization header straight to api.cloudflare.com. */
+export class RestTransport implements CloudflareTransport {
+  readonly auth = 'token' as const;
   readonly #token: string;
   readonly #fetch: FetchLike;
   readonly #baseUrl: string;
-  readonly #timeoutMs: number;
-  readonly #maxRetries: number;
-  readonly #maxRetryAfterMs: number;
-  readonly #sleep: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
 
-  constructor(options: ClientOptions) {
+  constructor(options: { token: string; fetch?: FetchLike; baseUrl?: string }) {
     const token = options.token.trim();
     if (!TOKEN_SHAPE.test(token)) {
       throw new CloudflareApiError({
@@ -274,6 +307,54 @@ export class CloudflareClient {
     this.#token = token;
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
     this.#baseUrl = (options.baseUrl ?? CLOUDFLARE_API_BASE).replace(/\/+$/, '');
+  }
+
+  get tokenKind(): TokenKind {
+    return tokenKindOf(this.#token);
+  }
+
+  secrets(): string[] {
+    return [this.#token];
+  }
+
+  async send(request: TransportRequest): Promise<TransportResponse> {
+    const url = new URL(`${this.#baseUrl}${request.path}`);
+    url.search = request.query.toString();
+    const response = await this.#fetch(url.toString(), {
+      method: request.method,
+      headers: {
+        Authorization: `Bearer ${this.#token}`,
+        Accept: 'application/json',
+        ...(request.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: request.body === undefined ? undefined : JSON.stringify(request.body),
+      signal: request.signal,
+    });
+    const retryAfter = response.headers.get('retry-after');
+    let text = '';
+    try {
+      text = await response.text();
+    } catch {
+      if (request.signal.aborted) throw request.signal.reason;
+    }
+    return { status: response.status, statusText: response.statusText, retryAfter, text };
+  }
+
+  toJSON(): { auth: 'token' } {
+    return { auth: 'token' };
+  }
+}
+
+export class CloudflareClient {
+  readonly #transport: CloudflareTransport;
+  readonly #timeoutMs: number;
+  readonly #maxRetries: number;
+  readonly #maxRetryAfterMs: number;
+  readonly #sleep: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
+
+  constructor(options: ClientOptions) {
+    if (options.transport) this.#transport = options.transport;
+    else this.#transport = new RestTransport({ token: options.token ?? '', fetch: options.fetch, baseUrl: options.baseUrl });
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.#maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
@@ -281,46 +362,51 @@ export class CloudflareClient {
   }
 
   get tokenKind(): TokenKind {
-    return tokenKindOf(this.#token);
+    return this.#transport.tokenKind;
+  }
+
+  get auth(): AuthMethod {
+    return this.#transport.auth;
+  }
+
+  get transport(): CloudflareTransport {
+    return this.#transport;
   }
 
   /** Never serialize the client (and with it the token). */
-  toJSON(): { tokenKind: TokenKind } {
-    return { tokenKind: this.tokenKind };
+  toJSON(): { tokenKind: TokenKind; auth: AuthMethod } {
+    return { tokenKind: this.tokenKind, auth: this.auth };
   }
 
   [Symbol.for('nodejs.util.inspect.custom')](): string {
-    return `CloudflareClient { tokenKind: '${this.tokenKind}' }`;
+    return `CloudflareClient { auth: '${this.auth}', tokenKind: '${this.tokenKind}' }`;
+  }
+
+  #secrets(): string[] {
+    return this.#transport.secrets();
   }
 
   async request<T, I = unknown>(path: string, options: RequestOptions<T>): Promise<ApiResponse<T, I>> {
     const method = options.method ?? 'GET';
     const endpoint = `${method} ${path}`;
-    const url = new URL(`${this.#baseUrl}${path}`);
+    const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options.query ?? {})) {
-      if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+      if (value !== undefined && value !== null) query.set(key, String(value));
     }
     const idempotent = options.idempotent ?? method === 'GET';
     const outer = options.signal;
+    const via = this.auth === 'login' ? 'mcp.cloudflare.com (the Cloudflare MCP server)' : 'api.cloudflare.com';
 
     for (let attempt = 0; ; attempt++) {
       if (outer?.aborted) throw this.#aborted(endpoint);
       const timeout = AbortSignal.timeout(this.#timeoutMs);
       const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
-      let response: Response;
+      let response: TransportResponse;
       try {
-        response = await this.#fetch(url.toString(), {
-          method,
-          headers: {
-            Authorization: `Bearer ${this.#token}`,
-            Accept: 'application/json',
-            ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
-          },
-          body: options.body === undefined ? undefined : JSON.stringify(options.body),
-          signal,
-        });
+        response = await this.#transport.send({ method, path, query, body: options.body, signal });
       } catch (error) {
         if (outer?.aborted) throw this.#aborted(endpoint);
+        if (error instanceof CloudflareApiError) throw error;
         if (timeout.aborted) {
           if (idempotent && attempt < this.#maxRetries) {
             await this.#backoff(attempt, null, outer, endpoint);
@@ -330,7 +416,7 @@ export class CloudflareClient {
             kind: 'timeout',
             message: `Cloudflare API ${endpoint} timed out after ${this.#timeoutMs}ms`,
             endpoint,
-            hint: 'Check network access to api.cloudflare.com from the bb server, then retry.',
+            hint: `Check network access to ${via} from the bb server, then retry.`,
           });
         }
         if (idempotent && attempt < this.#maxRetries) {
@@ -340,17 +426,16 @@ export class CloudflareClient {
         const reason = error instanceof Error ? `${error.message}${error.cause instanceof Error ? ` (${error.cause.message})` : ''}` : String(error);
         throw new CloudflareApiError({
           kind: 'network',
-          message: `Cloudflare API ${endpoint} failed: ${clipText(redact(reason, this.#token))}`,
+          message: `Cloudflare API ${endpoint} failed: ${clipText(redact(reason, this.#secrets()))}`,
           endpoint,
-          hint: 'Check network access to api.cloudflare.com from the bb server (proxy, DNS, firewall).',
+          hint: `Check network access to ${via} from the bb server (proxy, DNS, firewall).`,
         });
       }
 
       const status = response.status;
       if (RETRYABLE_STATUS.has(status) && attempt < this.#maxRetries && (status === 429 || idempotent)) {
-        const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
+        const retryAfter = parseRetryAfter(response.retryAfter);
         if (status !== 429 || retryAfter === null || retryAfter <= this.#maxRetryAfterMs) {
-          await response.body?.cancel().catch(() => undefined);
           await this.#backoff(attempt, retryAfter, outer, endpoint);
           continue;
         }
@@ -372,25 +457,25 @@ export class CloudflareClient {
     return new CloudflareApiError({ kind: 'aborted', message: `Cloudflare API ${endpoint} was cancelled`, endpoint });
   }
 
-  async #parse<T, I>(response: Response, endpoint: string, options: RequestOptions<T>): Promise<ApiResponse<T, I>> {
+  #parse<T, I>(response: TransportResponse, endpoint: string, options: RequestOptions<T>): ApiResponse<T, I> {
     const status = response.status;
+    const ok = status >= 200 && status < 300;
+    const text = response.text;
+    const secrets = this.#secrets();
     let raw: unknown;
-    let text = '';
     try {
-      text = await response.text();
       raw = text === '' ? undefined : JSON.parse(text);
     } catch {
-      if (options.signal?.aborted) throw this.#aborted(endpoint);
       raw = undefined;
     }
     const parsed = envelope.safeParse(raw);
-    const items = parsed.success ? itemsOf(parsed.data.errors, this.#token) : [];
-    const failed = !response.ok || (parsed.success && !parsed.data.success);
+    const items = parsed.success ? itemsOf(parsed.data.errors, secrets) : [];
+    const failed = !ok || (parsed.success && !parsed.data.success);
 
     if (failed) {
-      const kind = response.ok ? 'api' : kindFor(status);
-      const detail = items.length > 0 ? describe(items) : clipText(redact(text || response.statusText || 'no body', this.#token), 200);
-      const retryAfterMs = status === 429 ? parseRetryAfter(response.headers.get('retry-after')) : null;
+      const kind = ok ? 'api' : kindFor(status);
+      const detail = items.length > 0 ? describe(items) : clipText(redact(text || response.statusText || 'no body', secrets), 200);
+      const retryAfterMs = status === 429 ? parseRetryAfter(response.retryAfter) : null;
       const wait = retryAfterMs !== null ? ` (retry after ${Math.ceil(retryAfterMs / 1000)}s)` : '';
       throw new CloudflareApiError({
         kind,
@@ -399,7 +484,7 @@ export class CloudflareClient {
         endpoint,
         retryAfterMs,
         message: `Cloudflare API ${endpoint} returned HTTP ${status}: ${detail}${wait}`,
-        hint: hintFor(status, items, options),
+        hint: hintFor(status, items, options, this.auth),
       });
     }
     if (!parsed.success) {
@@ -418,7 +503,7 @@ export class CloudflareClient {
         kind: 'invalid_response',
         status,
         endpoint,
-        message: `Cloudflare API ${endpoint} returned an unexpected result shape (${clipText(redact(where, this.#token), 200)})`,
+        message: `Cloudflare API ${endpoint} returned an unexpected result shape (${clipText(redact(where, secrets), 200)})`,
         hint: 'The API may have changed since this plugin was written; please report it with the plugin version.',
       });
     }

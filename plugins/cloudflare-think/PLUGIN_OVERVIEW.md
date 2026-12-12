@@ -30,26 +30,29 @@ those references.
 
 Agents get `think_doctor`, `think_state` and `think_trace` for the local
 project, and `think_remote_trace`, `think_deployed` and `think_memory_recall`
-for deployed agents. The three remote tools are always offered; until a
-Cloudflare token is connected they make no request and tell the agent to ask
-you to connect. The `cloudflare-think` skill gives agents version-pinned Think
+for deployed agents. The three remote tools are always offered; until you
+sign in to Cloudflare they make no request and tell the agent to ask you to
+run `bb think login`. The `cloudflare-think` skill gives agents version-pinned Think
 references, cf-first project guidance and a deprecation list.
 
 ## Deployed agents
 
-To look at deployed agents, connect a read-only Cloudflare API token from
-your terminal:
+To look at deployed agents, sign in to Cloudflare from your terminal:
 
 ```sh
-printf '%s' "$CF_API_TOKEN" | bb think connect --token-stdin
+bb think login                      # open the link it prints and approve
+bb think login --code '<address>'   # the address your browser lands on
 bb think deployed
 bb think trace --remote --since 2h
 bb think memory recall <namespace> <profile> "what does the user like?"
 ```
 
-`bb think connect status` shows what the token can read, and
-`bb think disconnect` deletes it. The token stays on the bb server and is
-never shown.
+The login asks only for read scopes (`--memory` adds Agent Memory), lasts 30
+days and refreshes itself. `bb think connect status` shows the account, the
+granted scopes, the expiry and what each command can read; `bb think logout`
+revokes it. For CI, pipe a read-only API token into
+`bb think connect --token-stdin` instead. Credentials stay on the bb server
+and are never shown.
 
 The plugin adds Cloudflare's sign-in-free docs MCP servers to agent sessions
 (turn this off with the `docsMcp` setting). `bb think connect --mcp` shows how
@@ -58,10 +61,11 @@ to add Cloudflare's API MCP server in Settings → MCP connections.
 ## Requirements
 
 - Node 22.13 or later on the machine that holds the project, for `node:sqlite`.
-- For deployed agents: a Cloudflare account and an API token. Remote traces
-  need traces enabled in the Worker's observability settings.
-- Agent Memory is in private beta and needs a token with Agent Memory Write;
-  the plugin only reads.
+- For deployed agents: a Cloudflare account and a login (or an API token).
+  Remote traces need traces enabled in the Worker's observability settings.
+- Agent Memory is in private beta and needs the `agent-memory.write` scope
+  (`bb think login --memory`) or a token with Agent Memory Write; the plugin
+  only reads.
 
 The plugin is read-only. Locally, it only reads directories inside the
 thread's environment or working directory, on the thread's host.
