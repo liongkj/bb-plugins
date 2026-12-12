@@ -174,7 +174,36 @@ pages under `skills/cloudflare-think/references/`.
 
 ## Cloudflare account
 
-### Sign in (recommended)
+### Settings page
+
+Settings → Plugins → Cloudflare Think shows a **Cloudflare** section with one
+row per stored method (Login, API token). Each row shows which one remote
+commands use (Preferred), a status (Active, Expires in…, Needs sign-in again,
+Missing permission …, Unchecked), the granted scopes and when it was last
+checked. The row menu has Use for remote commands, Check now, Sign in again
+(login only) and Remove (with a confirm; removing the login revokes it at
+Cloudflare).
+
+**Add account** offers:
+
+- **Sign in with Cloudflare**: tick "Also allow Agent Memory" if needed, then
+  Continue. bb opens the Cloudflare link (it is also shown with Copy). After
+  you approve, the browser lands on a `http://127.0.0.1:8976/…` page that does
+  not load, which is expected, including on a remote bb such as a
+  `*.getbb.app` address. Copy the whole address from the address bar and paste
+  it into the dialog before the 10-minute countdown runs out. A state
+  mismatch, an expired link and a refused code (`invalid_grant`) each get
+  their own message.
+- **Use an API token**: paste a read-only token and, if it sees several
+  accounts, the account id. It is checked exactly as
+  `connect --token-stdin` checks it.
+
+The page and the CLI share one code path; the page never receives a token, a
+code or the PKCE verifier. Selecting one account among several logins has no
+page control yet: use `bb think login --account <id>`. `docsMcp` stays in the
+normal settings form below the section.
+
+### Sign in from the terminal
 
 ```sh
 bb think login            # prints a Cloudflare link; add --memory for Agent Memory

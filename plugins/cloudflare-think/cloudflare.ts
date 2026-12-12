@@ -97,6 +97,8 @@ export class CloudflareApiError extends Error {
   readonly retryAfterMs: number | null;
   /** Method and path (no query, no host); safe to show. */
   readonly endpoint: string | null;
+  /** Why a login step failed (the OAuth error kind, or `access_denied`); null for API errors. */
+  readonly reason: string | null;
 
   constructor(init: {
     kind: CloudflareErrorKind;
@@ -106,6 +108,7 @@ export class CloudflareApiError extends Error {
     hint?: string;
     retryAfterMs?: number | null;
     endpoint?: string | null;
+    reason?: string | null;
   }) {
     super(init.message);
     this.name = 'CloudflareApiError';
@@ -116,6 +119,7 @@ export class CloudflareApiError extends Error {
     this.hint = init.hint;
     this.retryAfterMs = init.retryAfterMs ?? null;
     this.endpoint = init.endpoint ?? null;
+    this.reason = init.reason ?? null;
   }
 
   get cliCode(): string {

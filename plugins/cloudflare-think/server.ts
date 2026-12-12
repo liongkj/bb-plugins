@@ -1,8 +1,7 @@
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { assertAccountId, CloudflareApiError, CloudflareClient, toPluginCliError, TOKEN_DASHBOARD_URL } from './cloudflare.js';
+import { assertAccountId, CloudflareApiError, toPluginCliError, TOKEN_DASHBOARD_URL } from './cloudflare.js';
 import {
-  accountChoiceHint,
   CLOUDFLARE_MCP_SERVERS,
   CONNECT_COMMAND,
   CONNECTION_SETTINGS,
@@ -12,7 +11,6 @@ import {
   healthy,
   LOGIN_COMMAND,
   LOGIN_PASTE_COMMAND,
-  resolveLoginAccount,
   DOCS_MCP_SERVERS,
   MCP_GATEWAY_EXPERIMENT,
   MCP_SETTINGS_PATH,
@@ -20,7 +18,6 @@ import {
   mcpGuide,
   openConnection,
   PERMISSION_ROWS,
-  resolveConnect,
   TOKEN_PARITY_NOTE,
   type RemoteDeps,
 } from './connection.js';
@@ -45,7 +42,9 @@ import {
   type Surface,
 } from './format.js';
 import { HOST_ERROR_CODES, HOST_ERROR_TAG, type HostErrorCode } from './host-codes.js';
+import { createConnectionOps } from './accounts.js';
 import { LoginSession } from './login.js';
+import { clientOnly, CONNECTION_CHANNEL, cloudflareRpcContract, createRpcHandlers } from './rpc.js';
 import { DEFAULT_SCOPES, MEMORY_SCOPE, parseScopes, PASTE_REDIRECT_URI, readGrant, OAuthError } from './oauth.js';
 import {
   getMemory,
@@ -149,6 +148,15 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
     deps: { fetch: deps.fetch, now },
     redirectUri: PASTE_REDIRECT_URI,
   });
+  const ops = createConnectionOps({
+    settings,
+    session,
+    kv: bb.storage.kv,
+    deps,
+    now,
+    changed: () => { void Promise.resolve(bb.realtime.publish(CONNECTION_CHANNEL, {})).catch(() => undefined); },
+  });
+  bb.rpc.register(cloudflareRpcContract, clientOnly(createRpcHandlers({ ops, settings, session })));
 
   // The MCP provider is synchronous and settings are async: cache the flag. It applies at the next session start anyway.
   let docsMcp: boolean = CONNECTION_SETTINGS.docsMcp.default;
@@ -321,45 +329,6 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
     }
   }
 
-  /** After a code exchange (or `login --account`): pick the account through the login, store it, describe. */
-  async function afterLogin(requested: string | null, signal: AbortSignal | undefined) {
-    const conn = await openConnection(settings, deps, session);
-    const grant = readGrant((await settings.get()).oauthGrant);
-    if (!conn || !grant) throw new PluginCliError('not logged in to Cloudflare', { code: 'not_logged_in', hint: `Run \`${LOGIN_COMMAND}\` first.` });
-    const client = new CloudflareClient({ transport: session.transport(), sleep: deps.sleep, timeoutMs: 60_000 });
-    const notes: string[] = [];
-    let accountId = conn.accountId;
-    let accountName = conn.accountName;
-    try {
-      const resolved = await resolveLoginAccount(client, { requested, current: conn.accountId, signal });
-      if (resolved.warning) notes.push(resolved.warning);
-      if (resolved.account) {
-        accountId = resolved.account.id;
-        accountName = resolved.account.name;
-        await settings.experimental_set({ accountId, accountName: accountName ?? '' });
-      } else {
-        accountId = null;
-        accountName = null;
-        await settings.experimental_set({ accountId: null, accountName: null });
-        notes.push(accountChoiceHint(resolved.accounts, resolved.truncated));
-      }
-    } catch (error) {
-      if (error instanceof PluginCliError) throw error;
-      if (!(error instanceof CloudflareApiError) || error.kind === 'aborted') throw error;
-      if (requested) {
-        accountId = requested;
-        accountName = null;
-        await settings.experimental_set({ accountId, accountName: '' });
-      }
-      notes.push(`could not list accounts through the login (${error.message})${requested ? '; using the given account' : ''}`);
-    }
-    if (conn.method !== 'login') notes.push('An API token is also stored and preferredAuth is token, so remote commands keep using the token: `bb plugin config cloudflare-think set preferredAuth login` switches.');
-    return describeConnection(
-      { ...conn, client: conn.method === 'login' ? conn.client : client, method: 'login', accountId, accountName },
-      { signal, notes, whoami: (s) => session.whoami(s) },
-    );
-  }
-
   bb.cli.register(
     defineCli({
       name: 'think',
@@ -518,22 +487,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
               return { exitCode: 1, stdout: formatConnectGuide(), stderr: 'no token given: pipe one in with --token-stdin (see above)\n' };
             }
             const surface = cliSurface(undefined);
-            const view = await remote(surface, async () => {
-              const client = new CloudflareClient({ token, fetch: deps.fetch, sleep: deps.sleep });
-              const resolved = await resolveConnect(client, { account: input.options.account, signal: ctx.signal });
-              await settings.experimental_set({ apiToken: token, accountId: resolved.account.id, accountName: resolved.account.name ?? '' });
-              const values = await settings.get();
-              const hasLogin = readGrant(values.oauthGrant) !== null;
-              const preferred = values.preferredAuth === 'token' ? 'token' : 'login';
-              const notes = [...resolved.warnings];
-              if (hasLogin && preferred === 'login') {
-                notes.push('A login is also stored and stays in use for remote commands. To use this token instead: `bb plugin config cloudflare-think set preferredAuth token` (or `bb think logout`).');
-              }
-              return describeConnection(
-                { client, method: 'token', accountId: resolved.account.id, accountName: resolved.account.name, stored: { login: hasLogin, token: true }, preferred: 'token', login: null },
-                { signal: ctx.signal, verified: resolved.token, notes },
-              );
-            });
+            const view = await remote(surface, () => ops.connectToken(token, input.options.account, ctx.signal));
             if (input.options.json) return jsonResult(view);
             return { exitCode: 0, stdout: `Connected.\n${formatConnection(view)}` };
           },
@@ -560,10 +514,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
           summary: 'Delete the stored Cloudflare API token from this bb server (`bb think logout` removes the login)',
           options: { json: jsonOption },
           async run(input) {
-            const values = await settings.get();
-            const had = Boolean(values.apiToken);
-            const keepAccount = readGrant(values.oauthGrant) !== null;
-            await settings.experimental_set({ apiToken: null, ...(keepAccount ? {} : { accountId: null, accountName: null }) });
+            const { had, loginRemains: keepAccount } = await ops.disconnectToken();
             if (input.options.json) return jsonResult({ disconnected: had, loginRemains: keepAccount });
             return {
               exitCode: 0,
@@ -604,10 +555,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
               const code = input.options.code.trim();
               // An empty paste must not fall through to starting a new attempt (that would replace the pending one).
               if (code === '') throw new PluginCliError('--code is empty', { code: 'invalid_arguments', hint: `Paste the address Cloudflare sent your browser to: ${LOGIN_PASTE_COMMAND}` });
-              const view = await remote(surface, async () => {
-                const { account } = await session.finish(code, ctx.signal);
-                return afterLogin(requested ?? account, ctx.signal);
-              });
+              const view = await remote(surface, () => ops.finishLogin(code, requested, ctx.signal));
               const exitCode = view.accountId ? 0 : 1;
               if (input.options.json) return { ...jsonResult(view), exitCode };
               return { exitCode, stdout: `Logged in to Cloudflare.\n${formatConnection(view)}` };
@@ -615,7 +563,7 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
             const existing = readGrant((await settings.get()).oauthGrant);
             const onlyAccount = requested !== null && existing !== null && !input.options.memory && input.options.scopes === undefined && !input.options.reregister;
             if (onlyAccount) {
-              const view = await remote(surface, () => afterLogin(requested, ctx.signal));
+              const view = await remote(surface, () => ops.afterLogin(requested, ctx.signal));
               const exitCode = view.accountId ? 0 : 1;
               return input.options.json ? { ...jsonResult(view), exitCode } : { exitCode, stdout: formatConnection(view) };
             }
@@ -626,21 +574,19 @@ function plugin(bb: BbPluginApi, deps: RemoteDeps) {
               throw new PluginCliError(error instanceof Error ? error.message : String(error), { code: 'invalid_arguments', hint: 'Pass scope ids such as workers-scripts.read, separated by spaces or commas.' });
             }
             if (input.options.memory && !scopes.includes(MEMORY_SCOPE)) scopes.push(MEMORY_SCOPE);
-            const start = await remote(surface, () => session.start({ scopes, account: requested, reregister: input.options.reregister, signal: ctx.signal }));
+            const start = await remote(surface, () => ops.startLogin({ scopes, account: requested, reregister: input.options.reregister, signal: ctx.signal }));
             if (input.options.json) {
-              return jsonResult({ authorizeUrl: start.url, redirectUri: start.redirectUri, scopes: start.scopes, expiresAt: new Date(start.expiresAt).toISOString(), replacesLogin: existing !== null });
+              return jsonResult({ authorizeUrl: start.url, redirectUri: start.redirectUri, scopes: start.scopes, expiresAt: new Date(start.expiresAt).toISOString(), replacesLogin: start.replacesLogin });
             }
-            return { exitCode: 0, stdout: formatLoginStart(start, { replacesLogin: existing !== null }) };
+            return { exitCode: 0, stdout: formatLoginStart(start, { replacesLogin: start.replacesLogin }) };
           },
         }),
         logout: cliCommand({
           summary: 'Revoke the Cloudflare login at Cloudflare and delete it from this bb server',
           options: { json: jsonOption },
           async run(input, ctx) {
-            const result = await session.logout(ctx.signal);
-            const values = await settings.get();
-            const tokenRemains = Boolean(values.apiToken);
-            if (result.hadLogin && !tokenRemains) await settings.experimental_set({ accountId: null, accountName: null });
+            const result = await ops.logout(ctx.signal);
+            const { tokenRemains } = result;
             if (input.options.json) return jsonResult({ loggedOut: result.hadLogin, revoked: result.revoked, detail: result.detail, tokenRemains });
             const lines = !result.hadLogin
               ? ['Not logged in; nothing to remove.']

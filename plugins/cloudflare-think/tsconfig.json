@@ -5,10 +5,12 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
-    "types": ["node"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node", "vitest/globals"],
+    "jsx": "react-jsx",
+    "esModuleInterop": true,
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["*.ts", "scripts/*.ts"]
+  "include": ["*.ts", "*.tsx", "scripts/*.ts", "components/**/*.ts", "components/**/*.tsx", "hooks/**/*.ts", "lib/**/*.ts"]
 }

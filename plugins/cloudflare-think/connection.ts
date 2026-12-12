@@ -195,14 +195,18 @@ export function activeMethod(stored: { login: boolean; token: boolean }, preferr
   return null;
 }
 
-/** Null when nothing is stored. Throws `invalid_token` (without the value) for a malformed API token. */
-export async function openConnection(settings: ConnectionSettings, deps: RemoteDeps, session: LoginSession): Promise<OpenConnection | null> {
+/**
+ * Null when nothing is stored (or, with `force`, when that method is not stored). `force` opens one stored method
+ * whichever is active, for the settings page's per-row check. Throws `invalid_token` (without the value) for a
+ * malformed API token.
+ */
+export async function openConnection(settings: ConnectionSettings, deps: RemoteDeps, session: LoginSession, force?: AuthMethod): Promise<OpenConnection | null> {
   const values = await settings.get();
   const token = values.apiToken?.trim();
   const grant = readGrant(values.oauthGrant);
   const stored = { login: grant !== null, token: Boolean(token) };
   const preferred: AuthMethod = values.preferredAuth === 'token' ? 'token' : 'login';
-  const method = activeMethod(stored, preferred);
+  const method = force ? (stored[force] ? force : null) : activeMethod(stored, preferred);
   if (method === null) return null;
   const client = method === 'login'
     ? new CloudflareClient({ transport: session.transport(), sleep: deps.sleep, timeoutMs: 60_000 })
