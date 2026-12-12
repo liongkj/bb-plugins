@@ -37,7 +37,12 @@ references, cf-first project guidance and a deprecation list.
 
 ## Deployed agents
 
-To look at deployed agents, sign in to Cloudflare from your terminal:
+To look at deployed agents, open Settings → Plugins → Cloudflare Think and
+choose **Add account → Sign in with Cloudflare** (or **Use an API token**).
+The settings section lists each stored method with its status, scopes and a
+menu to check, re-sign-in, pick the one remote commands use, or remove it.
+
+Or sign in from your terminal:
 
 ```sh
 bb think login                      # open the link it prints and approve

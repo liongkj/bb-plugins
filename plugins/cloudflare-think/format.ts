@@ -316,7 +316,8 @@ export function formatLoginStart(start: LoginStart, options: { replacesLogin: bo
 
 const PROBE_LABEL: Record<Probe['state'], string> = { granted: 'yes', denied: 'NO (denied)', unavailable: 'unavailable', error: 'unknown' };
 const CAPABILITY_COMMAND: Record<Probe['capability'], string> = { trace: 'trace --remote', deployed: 'deployed', memory: 'memory' };
-const CAPABILITY_SCOPE: Record<Probe['capability'], string> = { trace: 'workers-observability.read', deployed: 'workers-scripts.read', memory: MEMORY_SCOPE };
+/** The OAuth scope each capability needs (what `connect status` and the settings page name as missing). */
+export const CAPABILITY_SCOPE: Record<Probe['capability'], string> = { trace: 'workers-observability.read', deployed: 'workers-scripts.read', memory: MEMORY_SCOPE };
 
 function when(ms: number | null): string {
   return ms === null ? 'unknown' : iso(ms);

@@ -71,33 +71,37 @@ export function summarize(grant: StoredGrant): GrantSummary {
 
 /** OAuth failures as the CloudflareApiError the CLI and tools already render. */
 export function loginError(error: OAuthError, secrets: readonly string[] = []): CloudflareApiError {
+  return new CloudflareApiError({ ...loginFailure(error, secrets), reason: error.kind });
+}
+
+function loginFailure(error: OAuthError, secrets: readonly string[]): Omit<ConstructorParameters<typeof CloudflareApiError>[0], 'reason'> {
   const message = clipText(redact(error.message, secrets), 500);
   switch (error.kind) {
     case 'invalid_grant':
       if (error.message.startsWith('the code exchange')) {
-        return new CloudflareApiError({ kind: 'bad_request', status: error.status, message: `Cloudflare did not accept the pasted code: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` for a new link; a code works once, within 10 minutes, and only with the attempt that requested it.` });
+        return { kind: 'bad_request', status: error.status, message: `Cloudflare did not accept the pasted code: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` for a new link; a code works once, within 10 minutes, and only with the attempt that requested it.` };
       }
-      return new CloudflareApiError({ kind: 'unauthorized', status: error.status, message: `the Cloudflare login is no longer valid: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` again (a login lasts 30 days).` });
+      return { kind: 'unauthorized', status: error.status, message: `the Cloudflare login is no longer valid: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` again (a login lasts 30 days).` };
     case 'invalid_client':
-      return new CloudflareApiError({ kind: 'unauthorized', status: error.status, message: `Cloudflare no longer knows this plugin's OAuth client: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` again; it registers a new client.` });
+      return { kind: 'unauthorized', status: error.status, message: `Cloudflare no longer knows this plugin's OAuth client: ${message}`, hint: `Run \`${LOGIN_COMMAND}\` again; it registers a new client.` };
     case 'invalid_scope':
-      return new CloudflareApiError({ kind: 'bad_request', status: error.status, message, hint: `Check the names passed to --scopes, or run \`${LOGIN_COMMAND}\` without --scopes.` });
+      return { kind: 'bad_request', status: error.status, message, hint: `Check the names passed to --scopes, or run \`${LOGIN_COMMAND}\` without --scopes.` };
     case 'rate_limited':
-      return new CloudflareApiError({ kind: 'rate_limited', status: error.status, message, hint: 'Cloudflare refused this right now (it allows one refresh at a time). Wait a few seconds and retry.' });
+      return { kind: 'rate_limited', status: error.status, message, hint: 'Cloudflare refused this right now (it allows one refresh at a time). Wait a few seconds and retry.' };
     case 'network':
-      return new CloudflareApiError({ kind: 'network', message, hint: 'Check network access to mcp.cloudflare.com from the bb server.' });
+      return { kind: 'network', message, hint: 'Check network access to mcp.cloudflare.com from the bb server.' };
     case 'timeout':
-      return new CloudflareApiError({ kind: 'timeout', message, hint: 'Check network access to mcp.cloudflare.com from the bb server, then retry.' });
+      return { kind: 'timeout', message, hint: 'Check network access to mcp.cloudflare.com from the bb server, then retry.' };
     case 'server':
-      return new CloudflareApiError({ kind: 'server', status: error.status, message });
+      return { kind: 'server', status: error.status, message };
     case 'invalid_response':
-      return new CloudflareApiError({ kind: 'invalid_response', message });
+      return { kind: 'invalid_response', message };
     case 'state_mismatch':
     case 'login_expired':
     case 'no_pending_login':
     case 'access_denied':
     case 'invalid_request':
-      return new CloudflareApiError({ kind: 'bad_request', message, hint: `Run \`${LOGIN_COMMAND}\` to start a new login, then paste the address Cloudflare sends you to.` });
+      return { kind: 'bad_request', message, hint: `Run \`${LOGIN_COMMAND}\` to start a new login, then paste the address Cloudflare sends you to.` };
   }
 }
 
@@ -289,6 +293,7 @@ export class LoginSession {
       const denied = callback.error === 'access_denied';
       throw new CloudflareApiError({
         kind: 'bad_request',
+        reason: denied ? 'access_denied' : 'refused',
         message: denied ? 'the login was cancelled on Cloudflare\'s consent page (access_denied)' : `Cloudflare refused the login: ${callback.error}${callback.description ? `: ${callback.description}` : ''}`,
         hint: `Run \`${LOGIN_COMMAND}\` to try again.`,
       });

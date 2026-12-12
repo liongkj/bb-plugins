@@ -14,6 +14,8 @@ import plugin, { createPlugin } from './server.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 
+type RpcHandler = (input: unknown, context: unknown) => unknown;
+type RpcRegistration = { contract: Record<string, { input: StandardSchemaV1; output: StandardSchemaV1 }>; handlers: Record<string, RpcHandler> };
 type Tool = { name: string; parameters: { parse(value: unknown): unknown }; execute(args: unknown, ctx: unknown): Promise<unknown> };
 
 function makeWorkspace() {
@@ -52,7 +54,16 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
   });
   let handle: { experimental_set(values: Record<string, unknown>): Promise<Record<string, unknown>> } | null = null;
   const listeners: ((next: Record<string, unknown>, prev: Record<string, unknown>) => void)[] = [];
+  let rpc: RpcRegistration | null = null;
+  const published: string[] = [];
   const bb = {
+    rpc: {
+      register: (contract: Record<string, { input: StandardSchemaV1; output: StandardSchemaV1 }>, handlers: Record<string, RpcHandler>) => {
+        assert.equal(rpc, null, 'one rpc contract');
+        rpc = { contract, handlers };
+      },
+    },
+    realtime: { publish: (channel: string) => { published.push(channel); } },
     hosts: {
       experimental_client: () => ({
         async call(method: Parameters<typeof harness.experimental_call>[0], input: never, options: { hostId: string; signal?: AbortSignal }) {
@@ -119,10 +130,30 @@ function makeBb(envPath: string, options: { environmentId?: string | null; fetch
   factory(bb as unknown as BbPluginApi);
   assert.ok(cli, 'cli registered');
   const registration: PluginCliRegistration = cli;
+  assert.ok(rpc, 'rpc registered');
+  const registered: RpcRegistration = rpc;
+  /** Like bb's rpc route: validate input, call, validate output, strict JSON round trip. */
+  const callRpc = async (method: string, input: unknown = null, caller: { kind: 'client' } | { kind: 'plugin'; pluginId: string } = { kind: 'client' }) => {
+    const entry = registered.contract[method];
+    assert.ok(entry, `rpc ${method} declared`);
+    const parsedInput = await entry.input['~standard'].validate(input);
+    if (parsedInput.issues) throw new Error(`invalid input for ${method}: ${JSON.stringify(parsedInput.issues)}`);
+    const handler = registered.handlers[method]!;
+    const result = await handler(parsedInput.value, { experimental_caller: caller, experimental_user: { id: 'usr_1' }, experimental_signal: new AbortController().signal });
+    const parsedOutput = await entry.output['~standard'].validate(result);
+    if (parsedOutput.issues) throw new Error(`invalid output for ${method}: ${JSON.stringify(parsedOutput.issues)}`);
+    const text = JSON.stringify(parsedOutput.value);
+    rpcResponses.push(text);
+    return JSON.parse(text);
+  };
+  const rpcResponses: string[] = [];
   return {
     stored,
     kv,
     hostCalls,
+    published,
+    callRpc,
+    rpcResponses,
     run: (argv: string[], ctx: { cwd?: string; threadId?: string } = {}) => Promise.resolve(registration.run(argv, ctx)),
     tool: async (name: string, args: unknown) => {
       const tool = tools.get(name);
@@ -846,4 +877,136 @@ test('with both stored, the login is used unless preferredAuth is token', async 
   const disconnect = await bb.run(['disconnect']);
   assert.match(disconnect.stdout ?? '', /The Cloudflare login is still stored and in use/);
   assert.equal(bb.stored.accountId, ACCOUNT, 'the login keeps the account');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Settings page RPC: the same connection ops as the CLI, secret-free responses
+
+test('rpc login.start/finish use the CLI login path: the same pending attempt and stored grant; no secret in any response', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: NOW });
+  assert.deepEqual(await bb.callRpc('connection.get'), { rows: [], preferred: 'login', pendingLogin: null });
+
+  const start = await bb.callRpc('login.start', { memory: true });
+  assert.equal(start.ok, true);
+  assert.deepEqual(Object.keys(start).sort(), ['authorizeUrl', 'expiresAt', 'ok', 'redirectUri', 'replacesLogin', 'scopes']);
+  const url = new URL(start.authorizeUrl);
+  const pending = bb.kv.get('oauth:pending') as { verifier: string; state: string; scopes: string[] };
+  assert.equal(url.searchParams.get('state'), pending.state, 'the pending attempt lives in plugin kv, as for `bb think login`');
+  assert.equal(url.searchParams.get('code_challenge'), createHash('sha256').update(pending.verifier).digest('base64url'));
+  assert.ok(pending.scopes.includes('agent-memory.write'));
+  assert.equal(start.redirectUri, 'http://127.0.0.1:8976/cloudflare-think/callback');
+  assert.deepEqual((await bb.callRpc('connection.get')).pendingLogin, { expiresAt: NOW + 600_000, memory: true });
+
+  // The CLI finishes an attempt the page started: one code path, one pending slot.
+  const approved = fake.approve(start.authorizeUrl);
+  const cli = await bb.run(['login', '--code', approved.redirect, '--json']);
+  assert.equal(cli.exitCode, 0, cli.stdout);
+  assert.ok(String(bb.stored.oauthGrant).includes(SECRET_MARK));
+
+  // And the page finishes an attempt it started.
+  const again = await bb.callRpc('login.start', { memory: false });
+  assert.equal(again.replacesLogin, true);
+  const finish = await bb.callRpc('login.finish', { pasted: fake.approve(again.authorizeUrl).redirect });
+  assert.equal(finish.ok, true, JSON.stringify(finish));
+  assert.equal(bb.kv.has('oauth:pending'), false, 'single use');
+  const [row] = finish.view.rows;
+  assert.equal(row.method, 'login');
+  assert.equal(row.accountId, ACCOUNT);
+  assert.equal(row.accountName, 'Acme Prod');
+  assert.equal(row.inUse, true);
+  assert.equal(row.preferred, false, 'one method stored: nothing to prefer');
+  assert.deepEqual(row.scopes, ['offline_access', 'user:read', 'account:read', 'workers-observability.read', 'workers-scripts.read']);
+  assert.equal(row.check.state, 'active');
+  assert.equal(row.check.identity, 'dev@example.com');
+  assert.deepEqual(row.check.missing, ['workers-scripts.read']);
+  assert.ok(bb.published.includes('connection'));
+
+  const check = await bb.callRpc('connection.check', { method: 'login' });
+  assert.equal(check.rows[0].check.state, 'active');
+  const removed = await bb.callRpc('login.remove');
+  assert.equal(removed.revoked, true);
+  assert.deepEqual(removed.view.rows, []);
+  assert.equal(bb.stored.oauthGrant, undefined);
+
+  for (const text of bb.rpcResponses) {
+    noSecret(text);
+    for (const secret of [pending.verifier, approved.code]) assert.ok(!text.includes(secret), 'no verifier or code in a response');
+  }
+});
+
+test('rpc login.finish explains state mismatch, an expired attempt and a refused code without echoing the paste', async () => {
+  const clock = { now: NOW };
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const bb = makeBb('/nowhere', { fetch: fake.fetch, now: () => clock.now });
+  const first = await bb.callRpc('login.start', { memory: false });
+  clock.now += 1_000;
+  const second = await bb.callRpc('login.start', { memory: false });
+  const mismatch = await bb.callRpc('login.finish', { pasted: fake.approve(first.authorizeUrl).redirect });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.error.reason, 'state_mismatch');
+  assert.match(mismatch.error.message, /different login attempt/);
+  assert.equal(mismatch.pendingExpiresAt, second.expiresAt, 'a mismatch leaves the newest attempt waiting');
+
+  const bogus = await bb.callRpc('login.finish', { pasted: 'bogus-SECRETsecret-code' });
+  assert.equal(bogus.error.reason, 'invalid_grant');
+  assert.equal(bogus.pendingExpiresAt, null, 'a refused exchange consumes the attempt');
+  for (const text of bb.rpcResponses) assert.ok(!text.includes('bogus-SECRETsecret-code'), 'the paste is not echoed');
+
+  const late = await bb.callRpc('login.start', { memory: false });
+  clock.now += 11 * 60_000;
+  const expired = await bb.callRpc('login.finish', { pasted: fake.approve(late.authorizeUrl).redirect });
+  assert.equal(expired.error.reason, 'login_expired');
+  assert.equal((await bb.callRpc('connection.get')).pendingLogin, null);
+  assert.equal(bb.stored.oauthGrant, undefined);
+  for (const text of bb.rpcResponses) noSecret(text);
+  await assert.rejects(bb.callRpc('login.finish', { pasted: '   ' }), /invalid input/);
+});
+
+test('rpc token.connect verifies like `connect --token-stdin`; prefer switches preferredAuth; nothing secret comes back', async () => {
+  const fake = fakeCloudflareMcp({ execute: loginRoutes });
+  const api = mockFetch({
+    'GET /user/tokens/verify': [{ body: cfFixture('token-verify-user.json') }],
+    'GET /accounts': [{ body: cfFixture('accounts-page1.json') }, { body: cfFixture('accounts-page2.json') }, { body: cfFixture('accounts-page1.json') }, { body: cfFixture('accounts-page2.json') }],
+    ...probeRoutes(),
+  });
+  const fetch: FetchLike = (input, init) => (new URL(input).hostname === 'mcp.cloudflare.com' ? fake.fetch(input, init) : api.fetch(input, init));
+  const bb = makeBb('/nowhere', { fetch, now: NOW });
+
+  const ambiguous = await bb.callRpc('token.connect', { token: TOKEN, accountId: null });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.error.reason, 'account_required');
+  assert.equal(bb.stored.apiToken, undefined);
+
+  const ok = await bb.callRpc('token.connect', { token: `  ${TOKEN} `, accountId: ACCOUNT.toUpperCase() });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.deepEqual([bb.stored.apiToken, bb.stored.accountId], [TOKEN, ACCOUNT]);
+  const [row] = ok.view.rows;
+  assert.deepEqual([row.method, row.inUse, row.preferred, row.accountName], ['token', true, false, 'Acme Prod']);
+  assert.equal(row.check.state, 'active');
+  assert.equal(row.check.expiresOn, '2027-01-01T00:00:00Z');
+  assert.equal(row.expiresAt, Date.parse('2027-01-01T00:00:00Z'));
+
+  // Add a login: both stored, the login is preferred by default; the page flips it.
+  const start = await bb.callRpc('login.start', { memory: false });
+  const finish = await bb.callRpc('login.finish', { pasted: fake.approve(start.authorizeUrl).redirect });
+  assert.deepEqual(finish.view.rows.map((r: { method: string; inUse: boolean; preferred: boolean }) => [r.method, r.inUse, r.preferred]), [['login', true, true], ['token', false, false]]);
+  const preferToken = await bb.callRpc('connection.prefer', { method: 'token' });
+  assert.equal(bb.stored.preferredAuth, 'token');
+  assert.deepEqual(preferToken.rows.map((r: { inUse: boolean; preferred: boolean }) => [r.inUse, r.preferred]), [[false, false], [true, true]]);
+  const status = JSON.parse((await bb.run(['connect', 'status', '--json'])).stdout ?? '');
+  assert.equal(status.method, 'token', 'the CLI sees the same preference');
+
+  const tokenGone = await bb.callRpc('token.remove');
+  assert.deepEqual(tokenGone.rows.map((r: { method: string }) => r.method), ['login']);
+  assert.equal(bb.stored.apiToken, undefined);
+  assert.equal(bb.stored.accountId, ACCOUNT, 'the login keeps the account');
+  for (const text of bb.rpcResponses) noLeak(text);
+});
+
+test('rpc methods refuse calls from other plugins', async () => {
+  const bb = makeBb('/nowhere', { settings: { apiToken: TOKEN, accountId: ACCOUNT } });
+  await assert.rejects(bb.callRpc('connection.get', null, { kind: 'plugin', pluginId: 'other' }), (error: Error & { code?: string }) => error.code === 'forbidden');
+  await assert.rejects(bb.callRpc('token.remove', null, { kind: 'plugin', pluginId: 'other' }), (error: Error & { code?: string }) => error.code === 'forbidden');
+  assert.equal(bb.stored.apiToken, TOKEN);
 });
