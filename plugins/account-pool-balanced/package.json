@@ -32,8 +32,8 @@
     "@hugeicons/react": "^1.1.5",
     "@radix-ui/react-collapsible": "^1.1.12",
     "@radix-ui/react-slot": "^1.2.3",
-    "undici": "^7.28.0",
-    "zod": "^4.3.6"
+    "undici": "^7.30.5",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "^0.4.94",
@@ -49,14 +49,14 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cron-parser": "^5.10.1",
-    "hono": "^4.13.8",
+    "hono": "^4.13.16",
     "jsdom": "^29.0.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tailwind-merge": "^3.5.0",
     "tsx": "^4.23.13",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.1"
+    "vitest": "^5.1.2"
   },
   "license": "MIT",
   "repository": {
