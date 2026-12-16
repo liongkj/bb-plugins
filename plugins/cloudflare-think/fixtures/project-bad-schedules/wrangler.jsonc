@@ -1,0 +1,14 @@
+{
+	"name": "bad-schedules",
+	"main": "src/server.ts",
+	"compatibility_date": "2026-12-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [
+			{ "class_name": "NoDefaultTz", "name": "NoDefaultTz" },
+			{ "class_name": "WithDefaultTz", "name": "WithDefaultTz" }
+		]
+	},
+	"migrations": [{ "new_sqlite_classes": ["NoDefaultTz", "WithDefaultTz"], "tag": "v1" }],
+	"observability": { "traces": { "enabled": true } }
+}

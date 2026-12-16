@@ -1,0 +1,164 @@
+{
+  "_source": "https://developers.cloudflare.com/api/observability/agents/traces/methods/events/ (span attribute location inside TelemetryEvent is undocumented; placed in `source` here) — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [
+    {
+      "message": "Successful request"
+    }
+  ],
+  "result": [
+    {
+      "dataset": "cloudflare-workers",
+      "timestamp": 1765530001500,
+      "source": {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "set_context",
+        "gen_ai.tool.call.id": "call_1"
+      },
+      "$metadata": {
+        "id": "e5",
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "tl1",
+        "parentSpanId": "inv1",
+        "spanName": "execute_tool set_context",
+        "spanStatus": "ok",
+        "startTime": 1765530001500,
+        "endTime": 1765530001800,
+        "duration": 300,
+        "service": "think-app",
+        "type": "cf-worker-span"
+      },
+      "$workers": {
+        "scriptName": "think-app",
+        "eventType": "fetch",
+        "executionModel": "durableObject",
+        "durableObjectId": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      }
+    },
+    {
+      "dataset": "cloudflare-workers",
+      "timestamp": 1765530002000,
+      "source": {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.request.model": "@cf/moonshotai/kimi-k2.6",
+        "gen_ai.provider.name": "workers-ai",
+        "gen_ai.usage.input_tokens": 1000,
+        "gen_ai.usage.output_tokens": 200,
+        "cloudflare.agents.response.finish_reason": "stop"
+      },
+      "$metadata": {
+        "id": "e4",
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "ch2",
+        "parentSpanId": "inv1",
+        "spanName": "chat @cf/moonshotai/kimi-k2.6",
+        "spanStatus": "ok",
+        "startTime": 1765530002000,
+        "endTime": 1765530004100,
+        "duration": 2100,
+        "service": "think-app",
+        "type": "cf-worker-span"
+      },
+      "$workers": {
+        "scriptName": "think-app",
+        "eventType": "fetch",
+        "executionModel": "durableObject",
+        "durableObjectId": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      }
+    },
+    {
+      "dataset": "cloudflare-workers",
+      "timestamp": 1765530001550,
+      "source": {},
+      "$metadata": {
+        "id": "e3",
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "ap1",
+        "parentSpanId": "tl1",
+        "spanName": "tool_approval set_context",
+        "spanStatus": "unset",
+        "startTime": 1765530001550,
+        "endTime": 1765530001570,
+        "duration": 20,
+        "service": "think-app",
+        "type": "cf-worker-span"
+      },
+      "$workers": {
+        "scriptName": "think-app",
+        "eventType": "fetch",
+        "executionModel": "durableObject",
+        "durableObjectId": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      }
+    },
+    {
+      "dataset": "cloudflare-workers",
+      "timestamp": 1765530000100,
+      "source": {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.request.model": "@cf/moonshotai/kimi-k2.6",
+        "gen_ai.provider.name": "workers-ai",
+        "gen_ai.usage.input_tokens": 800,
+        "gen_ai.usage.output_tokens": 40,
+        "cloudflare.agents.response.finish_reason": "tool-calls"
+      },
+      "$metadata": {
+        "id": "e2",
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "ch1",
+        "parentSpanId": "inv1",
+        "spanName": "chat @cf/moonshotai/kimi-k2.6",
+        "spanStatus": "ok",
+        "startTime": 1765530000100,
+        "endTime": 1765530001400,
+        "duration": 1300,
+        "service": "think-app",
+        "type": "cf-worker-span"
+      },
+      "$workers": {
+        "scriptName": "think-app",
+        "eventType": "fetch",
+        "executionModel": "durableObject",
+        "durableObjectId": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      }
+    },
+    {
+      "dataset": "cloudflare-workers",
+      "timestamp": 1765530000000,
+      "source": {
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": "ChatAgent",
+        "gen_ai.agent.id": "alice",
+        "gen_ai.conversation.id": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      },
+      "$metadata": {
+        "id": "e1",
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "inv1",
+        "parentSpanId": "fetch0",
+        "spanName": "invoke_agent ChatAgent",
+        "spanStatus": "ok",
+        "startTime": 1765530000000,
+        "endTime": 1765530004200,
+        "duration": 4200,
+        "service": "think-app",
+        "type": "cf-worker-span"
+      },
+      "$workers": {
+        "scriptName": "think-app",
+        "eventType": "fetch",
+        "executionModel": "durableObject",
+        "durableObjectId": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      }
+    }
+  ],
+  "result_info": {
+    "count": 5,
+    "per_page": 100,
+    "from": 1765443600000,
+    "to": 1765530005000,
+    "cursors": {
+      "after": null
+    }
+  }
+}

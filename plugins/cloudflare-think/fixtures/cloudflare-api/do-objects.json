@@ -1,0 +1,20 @@
+{
+  "_source": "https://developers.cloudflare.com/api/durable-objects/namespaces/objects/methods/list/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": [
+    {
+      "id": "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8",
+      "hasStoredData": true
+    },
+    {
+      "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "hasStoredData": false
+    }
+  ],
+  "result_info": {
+    "count": 2,
+    "cursor": "AAAAANuhDN7SjacTnSVsDu3WW1Lvst6dxJGTjRY5BhxPXdf6L6uTcpd_NVtjhn11OUYRsVEykxoUwF-JQU4dn6QylZSKTOJuG0indrdn_MlHpMRtsxgXjs-RPdHYIVm3odE_uvEQ_dTQGFm8oikZMohns34DLBgrQpc"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "_source": "https://developers.cloudflare.com/agent-memory/api/http-api/ — synthesized from the Cloudflare docs; request keys (per_page, cursor, session_id, type) checked against the cf 1.1.0 agent-memory schema on 2026-12-12; NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": [
+    {
+      "id": "01JZ7Q0X5V8M9K2R3T4W5Y6Z7B",
+      "type": "fact",
+      "summary": "The user prefers tea over coffee.",
+      "sessionId": "s-1",
+      "createdAt": "2026-06-01T10:00:00Z",
+      "updatedAt": "2026-06-01T10:00:00Z"
+    }
+  ],
+  "result_info": {
+    "count": 1,
+    "per_page": 100
+  }
+}

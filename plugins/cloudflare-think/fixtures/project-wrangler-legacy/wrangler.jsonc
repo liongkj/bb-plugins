@@ -1,0 +1,10 @@
+{
+	"name": "think-proto-legacy",
+	"main": "src/server.ts",
+	"compatibility_date": "2026-12-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [{ "class_name": "ProtoAgent", "name": "ProtoAgent" }]
+	},
+	"migrations": [{ "new_sqlite_classes": ["ProtoAgent"], "tag": "v1" }]
+}

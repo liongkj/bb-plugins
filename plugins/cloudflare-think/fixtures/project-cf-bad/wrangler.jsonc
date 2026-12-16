@@ -1,0 +1,2 @@
+// Left over from before `cf migrate`; cf never reads it.
+{ "name": "bad-cf", "main": "src/server.ts" }

@@ -1,0 +1,18 @@
+{
+  "_source": "https://developers.cloudflare.com/agent-memory/api/http-api/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": [
+    {
+      "id": "ns_01JZ7Q0X5V8M9K2R3T4W5Y6Z7A",
+      "name": "support",
+      "created_at": "2026-06-01T10:00:00Z",
+      "updated_at": "2026-06-02T10:00:00Z"
+    }
+  ],
+  "result_info": {
+    "count": 1,
+    "per_page": 20
+  }
+}

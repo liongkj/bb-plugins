@@ -1,0 +1,28 @@
+{
+  "_source": "https://developers.cloudflare.com/api/accounts/methods/list/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": [
+    {
+      "id": "023e105f4ecef8ad9ca31a8372d0c353",
+      "name": "Acme Prod",
+      "type": "standard",
+      "created_on": "2024-02-01T00:00:00Z",
+      "settings": {
+        "enforce_twofactor": false
+      }
+    },
+    {
+      "id": "1f4d0b2a9c8e7d6f5a4b3c2d1e0f9a8b",
+      "name": "Acme Staging",
+      "type": "standard"
+    }
+  ],
+  "result_info": {
+    "page": 1,
+    "per_page": 2,
+    "count": 2,
+    "total_count": 3
+  }
+}

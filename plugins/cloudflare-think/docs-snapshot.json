@@ -1,0 +1,118 @@
+{
+  "thinkVersion": "0.25.2",
+  "docsDescribe": "0.24.0",
+  "agentsVersion": "0.36.0",
+  "fetchedAt": "2026-12-12",
+  "sources": [
+    {
+      "url": "https://developers.cloudflare.com/agents/agent-class/agent-tools/index.md",
+      "file": "agent-class-agent-tools.md",
+      "sha256": "ce70ac7f746a2763b8720df728fd2e142c72219b0a9e1cf70de468d27a5c53d5"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/concepts/context/index.md",
+      "file": "concepts-context.md",
+      "sha256": "116392d1257917ffd97bf4318ef43c473e58315bf33c0a6d857085f1ed109bf0"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/concepts/sessions/index.md",
+      "file": "concepts-sessions.md",
+      "sha256": "4e7f8a25949f560b3e8583eb15b65856b297c84a7077f847b7e27ee2eee63a21"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/getting-started/testing-your-agent/index.md",
+      "file": "getting-started-testing-your-agent.md",
+      "sha256": "d7e0d36f0c5834ce346223350e9266c63e7eb6157f671f67e2720151676d218c"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/runtime/capabilities/sessions/index.md",
+      "file": "runtime-capabilities-sessions.md",
+      "sha256": "1a8c8d69e69bf7c870dea773f3ef57e776821801ba0bdac71af6cc41ef228dad"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/actions/index.md",
+      "file": "think-actions.md",
+      "sha256": "abdb9d65a3f3ee15deec5a0b10bf44e72325436f7c2146fead9888f2f8d6c4aa"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/channels/index.md",
+      "file": "think-channels.md",
+      "sha256": "f38d7da2431db41ad9b1c085d03f92418ae5bef0f8d3cbffcd3469d23e31caf5"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/client-tools/index.md",
+      "file": "think-client-tools.md",
+      "sha256": "ffde254e1e80db3c9c81a13951ddeaa222a022eb0fc638c2e7c3d782678e8250"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/configuration/index.md",
+      "file": "think-configuration.md",
+      "sha256": "9ba19f465205d463fcc3cdfa89a5a2a4774596bb0367a513c61f0ecab1f58737"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/context/index.md",
+      "file": "think-context.md",
+      "sha256": "163741e56ac151d0922a5d9164bca742ec531bf6867cdff5926fe0e37a57add0"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/getting-started/index.md",
+      "file": "think-getting-started.md",
+      "sha256": "2a6ccbcbdf2a554064f25d0458bbe8117b9f0dffdb591586be381396900d61ae"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/lifecycle-hooks/index.md",
+      "file": "think-lifecycle-hooks.md",
+      "sha256": "3baa33517284aec3930644f8365284d5167afb8aa70546043387ecaba7104955"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/messengers/index.md",
+      "file": "think-messengers.md",
+      "sha256": "6bfddef0abaaa8d0191a5b5d877e3cb35d6dd0b4b3d071bc184a199e1e7a3bbe"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/programmatic-submissions/index.md",
+      "file": "think-programmatic-submissions.md",
+      "sha256": "4622f3a119e318194be4f5e707f4f435bd19f8ad8fb8a002c7f648e6a89f407c"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/recovery/index.md",
+      "file": "think-recovery.md",
+      "sha256": "b13451d2e1a710dcb434f2556c5b1f8f8da73bd2b3e57c2d8e3f560e9b4f4035"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/scheduled-tasks/index.md",
+      "file": "think-scheduled-tasks.md",
+      "sha256": "4926e6dddfdf430f3cebd10ffc0347ed4b69882b371a6916a9c42c309b5b61c8"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/sessions/index.md",
+      "file": "think-sessions.md",
+      "sha256": "a3c65865ecfe667cd2961269ea560032e639a316cce8956493f521f3abd0d0bd"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/sub-agents/index.md",
+      "file": "think-sub-agents.md",
+      "sha256": "d1525f22cff2d81de057cf9f42255023a5d4acd2bcb674239b86d999ce883444"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/tools/index.md",
+      "file": "think-tools.md",
+      "sha256": "3e96cb1002d3d2a97102bb7dceb47d4d3dcc096f67c3050fb4fa3aafd99437d5"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/workflows/index.md",
+      "file": "think-workflows.md",
+      "sha256": "e25d8f6cead622e6131a16e5d343ec7a12ce53fa0fbb392555085d748069131f"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/harnesses/think/index.md",
+      "file": "think.md",
+      "sha256": "8831900843e5ba5a88b7fd34e44b36fc041ee95d8ae16679acc4de18eb9c4d18"
+    },
+    {
+      "url": "https://developers.cloudflare.com/agents/tools/skills/index.md",
+      "file": "tools-skills.md",
+      "sha256": "58b4bc27a13a7d95d8162e36d64e2710a3ff4224e0a02f89b62c04f5e177bf41"
+    }
+  ]
+}

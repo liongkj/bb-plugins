@@ -3030,6 +3030,37 @@ describe("Account Pool plugin", () => {
     );
   });
 
+  it("authenticates pooled Claude after the remote BB proxy replaces Authorization", async () => {
+    const forwardedHeaders: IncomingMessage["headers"][] = [];
+    const upstream = await startUpstream(async (request, response) => {
+      forwardedHeaders.push(request.headers);
+      await readRequestBody(request);
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end("{}");
+    });
+    cleanups.push(upstream.close);
+    const fixture = await createFixture({ upstreamUrl: upstream.url });
+    const entries = await fixture.host.harness.behavior.resolveProviderEnv(
+      "claude-code",
+      { threadId: "thread-two", projectId: "project-one", hostId: "host-two" },
+    );
+    const customHeaders = entries.find(
+      (entry) => entry.name === "ANTHROPIC_CUSTOM_HEADERS",
+    )?.value;
+    const headers = new Headers(authHeaders("synthetic-remote-host-key"));
+    for (const line of typeof customHeaders === "string" ? customHeaders.split("\n") : []) {
+      const separator = line.indexOf(":");
+      headers.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim());
+    }
+    const response = await fixture.host.harness.behavior.fetchHttp(
+      "POST", "/v1/messages", { headers, body: "{}" },
+    );
+    await response.text();
+    expect(response.status).toBe(200);
+    expect(forwardedHeaders).toHaveLength(1);
+    expect(forwardedHeaders[0]).not.toHaveProperty("x-bb-account-pool-token");
+  });
+
   it("resolves distinct secret machine tokens and honors per-thread bypass", async () => {
     const upstream = await startUpstream(async (request, response) => {
       await readRequestBody(request);
@@ -3056,6 +3087,11 @@ describe("Account Pool plugin", () => {
         name: "ANTHROPIC_AUTH_TOKEN",
         value: fixture.key,
         reason: "Account Pooler hub token for this machine",
+      },
+      {
+        name: "ANTHROPIC_CUSTOM_HEADERS",
+        value: `x-bb-account-pool-token: ${fixture.key}`,
+        reason: "Preserve the pool token when the remote BB proxy replaces Authorization",
       },
       {
         name: "ENABLE_TOOL_SEARCH",

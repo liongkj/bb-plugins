@@ -81,6 +81,8 @@ import type {
   QuotaStore,
 } from "./store.js";
 
+export const HUB_TOKEN_HEADER = "x-bb-account-pool-token";
+
 const DEFAULT_REFRESH_URL = "https://platform.claude.com/v1/oauth/token";
 const DEFAULT_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const DEFAULT_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
@@ -288,7 +290,7 @@ export class AccountPoolHub {
   }
 
   requestToken(request: Request, adapter?: ProviderAdapter): string | null {
-    return request.headers.get("x-bb-account-pool-token") ??
+    return request.headers.get(HUB_TOKEN_HEADER) ??
       readBearer(request.headers.get("authorization")) ?? adapter?.inboundToken?.(request.headers) ?? null;
   }
 

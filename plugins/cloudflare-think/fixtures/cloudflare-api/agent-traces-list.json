@@ -1,0 +1,54 @@
+{
+  "_source": "https://developers.cloudflare.com/api/observability/agents/traces/methods/list/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [
+    {
+      "message": "Successful request"
+    }
+  ],
+  "result": [
+    {
+      "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "rootSpanName": "fetch",
+      "rootTransactionName": "GET /agents/chat-agent/alice",
+      "services": [
+        "think-app"
+      ],
+      "agents": [
+        "ChatAgent"
+      ],
+      "conversationIds": [
+        "fe7803fc55b964e09d94666545aab688d360c6bda69ba349ced1e5f28d2fc2c8"
+      ],
+      "spans": 5,
+      "traceStartMs": 1765530000000,
+      "traceEndMs": 1765530004200,
+      "traceDurationMs": 4200,
+      "lastActivityMs": 1765530004200,
+      "llmCallCount": 2,
+      "llmErrorCount": 0,
+      "toolCallCount": 1,
+      "toolErrorCount": 0,
+      "errorCount": 0,
+      "inputTokens": 1800,
+      "outputTokens": 240,
+      "totalTokens": 2040,
+      "models": [
+        "@cf/moonshotai/kimi-k2.6"
+      ],
+      "providers": [
+        "workers-ai"
+      ]
+    }
+  ],
+  "result_info": {
+    "count": 1,
+    "per_page": 20,
+    "from": 1765443600000,
+    "to": 1765530005000,
+    "cursors": {
+      "after": null
+    }
+  }
+}

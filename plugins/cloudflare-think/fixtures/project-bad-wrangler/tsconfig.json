@@ -1,0 +1,4 @@
+{
+	// legacy decorators break @callable()
+	"compilerOptions": { "experimentalDecorators": true, "target": "ES2022" },
+}

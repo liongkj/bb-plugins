@@ -1,0 +1,14 @@
+{
+  "_source": "https://developers.cloudflare.com/api/observability/agents/traces/methods/list/ (429 response) — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": false,
+  "errors": [
+    {
+      "message": "Too many requests"
+    }
+  ],
+  "messages": [
+    {
+      "message": "Too many requests"
+    }
+  ]
+}

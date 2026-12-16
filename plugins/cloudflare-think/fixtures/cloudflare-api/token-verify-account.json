@@ -1,0 +1,10 @@
+{
+  "_source": "https://developers.cloudflare.com/api/accounts/tokens/methods/verify/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "id": "0c4a1f9d2b8e4b7a9f1e2d3c4b5a6978",
+    "status": "active"
+  }
+}

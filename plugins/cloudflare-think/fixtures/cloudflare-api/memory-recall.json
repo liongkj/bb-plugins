@@ -1,0 +1,18 @@
+{
+  "_source": "https://developers.cloudflare.com/agent-memory/api/http-api/ — synthesized from the Cloudflare docs and OpenAPI schema (4.0.0, 2026-12-12), NOT captured live (UNVERIFIED-LIVE)",
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "answer": "The user prefers tea over coffee.",
+    "count": 1,
+    "candidates": [
+      {
+        "id": "01JZ7Q0X5V8M9K2R3T4W5Y6Z7B",
+        "summary": "User likes tea.",
+        "sessionId": null,
+        "score": 0.92
+      }
+    ]
+  }
+}
