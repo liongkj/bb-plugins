@@ -409,7 +409,7 @@ export class AccountPoolHub {
     const adapter = this.adapter(account.provider);
     const route=await this.acquireRoute(account);
     if (!adapter.refreshesUsageWhileBusy && (this.inFlightByAccount.get(account.id) ?? 0) > 0) {
-      if (force) throw new Error("The account is processing a request. Retry refreshing quotas after it finishes.");
+      if (force) throw new Error("The account is busy with a request. Refresh quotas when it finishes.");
       return;
     }
     const now = this.options.now();
@@ -444,7 +444,7 @@ export class AccountPoolHub {
         if (error instanceof AccountAuthorizationRequiredError) {
           const rejected = this.authorizationFailures.get(error) ?? usageSecret;
           const marked = rejected === undefined ? false : await this.markAuthError(account, rejected, error.accountMessage, this.stopped.signal);
-          if (!marked) throw new TransientOAuthRefreshError("Authorization changed while checking quotas; retry.", 0);
+          if (!marked) throw new TransientOAuthRefreshError("Authorization changed while checking quotas. Try again.", 0);
           this.options.onAccountsChanged();
           throw new Error(error.accountMessage);
         }
@@ -1177,7 +1177,7 @@ export class AccountPoolHub {
     const now = this.options.now();
     const settings = this.options.getSettings();
     const threshold = settings.switchThreshold;
-    const balanced = settings.routingStrategy === "balanced";
+    const { routingStrategy } = settings;
     const workWeek = {
       restDays: settings.restDays,
       offsetMinutes: -new Date(now).getTimezoneOffset(),
@@ -1238,12 +1238,13 @@ export class AccountPoolHub {
     const bestTier = Math.min(...candidates.map(tier));
     const preferredCandidates = candidates.filter(entry => tier(entry) === bestTier);
     const draining = preferredCandidates.filter(({ account }) => account.drainOnce);
-    const next = balanced
+    const next = routingStrategy !== "sequential"
       ? rankByBalance(
           preferredCandidates,
           (accountId) => this.inFlightByAccount.get(accountId) ?? 0,
           now,
           workWeek,
+          routingStrategy,
         )[0]
       : ordered
           .map((account) =>
@@ -1254,7 +1255,7 @@ export class AccountPoolHub {
       bound !== undefined && unattempted.includes(bound) && (candidates.length === 0 || tier(bound) <= bestTier)
         ? bound
         : ((inherited && (candidates.length === 0 || tier(inherited) <= bestTier) ? inherited : undefined) ??
-          (draining.length === 0 && !balanced &&
+          (draining.length === 0 && routingStrategy === "sequential" &&
           boundAccountId === null &&
           previousAccountId === null &&
           activeAccount !== undefined &&

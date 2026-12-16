@@ -93,7 +93,8 @@ const HELP = [
   "  bb pool browser open <id|email|label> [--url <url>]",
   "  bb pool browser list [--json]",
   "",
-  "Accounts run sequentially by priority, then order added. The current fallback stays active until unavailable.",
+  "routingStrategy options are sequential (default), balanced, five-hour-first (earliest upcoming 5-hour reset) and smart-hybrid (balance plus expiring 5-hour quota).",
+  "Sequential routing uses priority, then order added. The current fallback stays active until unavailable.",
   "Reorder includes every account for the provider and changes the next failover sequence; existing conversations stay pinned.",
 ].join("\n");
 

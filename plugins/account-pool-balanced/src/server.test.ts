@@ -7793,7 +7793,46 @@ describe('project subscription routing', () => {
     await rpc('account.enable',{id:draining.id});await rpc('account.setDrainOnce',{accountId:draining.id,enabled:false});await send();expect(attempts.at(-1)).toBe('sk-general');
   });
 
-  it.each(['sequential','balanced'] as const)('returns a warm session to its recovered project before general manual drain (%s)',async strategy=>{
+  it.each(["five-hour-first", "smart-hybrid"])("routes new sessions with %s while respecting pins and limits", async strategy => {
+    const now = Date.now();
+    const attempts: Array<string | null> = [];
+    const fixture = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      apiKey: "sk-later",
+      options: {
+        now: () => now,
+        fetch: async (_input, init) => {
+          attempts.push(new Headers(init?.headers).get("x-api-key"));
+          return Response.json({});
+        },
+      },
+    });
+    const { behavior } = fixture.host.harness;
+    const sooner = await addApiAccount(fixture, "sk-sooner", 200);
+    const quotas = new QuotaStore(fixture.host.bb.storage.database());
+    const setWindow = (id: string, minutes: number, used: number) =>
+      quotas.put({ ...quotas.get(id), fiveHourResetAt: now + minutes * 60_000, fiveHourUtilization: used });
+    const send = async (session: string) => {
+      const response = await behavior.fetchHttp("POST", "/v1/messages", {
+        headers: authHeaders(fixture.key),
+        body: JSON.stringify({ metadata: { user_id: JSON.stringify({ session_id: session }) } }),
+      });
+      expect(response.status).toBe(200);
+      await response.text();
+    };
+    setWindow(fixture.account.id, 120, 0.1);
+    setWindow(sooner.id, 30, 0.2);
+    await send("original");
+    const result = await behavior.runCli(["config", "set", "routingStrategy", strategy]);
+    expect(result.exitCode).toBe(0);
+    await send("new");
+    await send("original");
+    setWindow(sooner.id, 30, 1);
+    await send("after-limit");
+    expect(attempts).toEqual(["sk-later", "sk-sooner", "sk-later", "sk-later"]);
+  });
+
+  it.each(['sequential','balanced','five-hour-first','smart-hybrid'] as const)('returns a warm session to its recovered project before general manual drain (%s)',async strategy=>{
     let clock=Date.now();
     const attempts:Array<string|null>=[];
     const fixture=await createFixture({upstreamUrl:'https://upstream.example',apiKey:'sk-general',priority:0,options:{now:()=>clock,fetch:async(_input,init)=>{attempts.push(new Headers(init?.headers).get('x-api-key'));return Response.json({});}}});
@@ -8621,7 +8660,7 @@ describe("busy Codex usage collection", () => {
     const response=await fixture.host.harness.behavior.fetchHttp("POST","/v1/messages",{headers:authHeaders(fixture.key),body:"{}"});
     try {
       const before=usageCalls;
-      await expect(fixture.host.harness.behavior.callRpc("account.refreshUsage",{accountId:fixture.account.id})).rejects.toThrow("The account is processing a request");
+      await expect(fixture.host.harness.behavior.callRpc("account.refreshUsage",{accountId:fixture.account.id})).rejects.toThrow("The account is busy with a request");
       expect(usageCalls).toBe(before);
     } finally {await response.body?.cancel();}
   });

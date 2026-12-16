@@ -75,11 +75,11 @@ export function AccountPolicyForm({ account, threshold, drainHours, save, onUnsa
           </div>;
         })}
         <Button size="sm" variant="outline" onClick={() => change({ schedule: { ...draft.schedule!, intervals: [...draft.schedule!.intervals, { days: [1,2,3,4,5], start: '09:00', end: '18:00' }] } })}>Add interval</Button>
-        <p className="pool-settings-help">Days refer to the interval start. 20:00–08:00 ends the following day. Without intervals, the account is unavailable. Outside schedule new requests do not start, except in «Use until exhausted».</p>
+        <p className="pool-settings-help">Days refer to the interval start. 20:00–08:00 ends the following day. Without intervals, the account is unavailable. Only “Use until exhausted” allows new requests outside the schedule.</p>
       </div>}
     </fieldset>
     {account.drainOnce && <p className="text-sm">Until exhausted: quota reserve and scheduling are temporarily disabled.</p>}
-    <p className="pool-settings-help">Changes are saved automatically. The «Use until exhausted» temporarily overrides shared and account-specific quota reserves, schedules, and project restrictions. It turns off after the first exhausted limit.</p>
+    <p className="pool-settings-help">Changes are saved automatically. “Use until exhausted” temporarily overrides quota reserves and schedules within the allowed projects. It turns off after the first exhausted limit.</p>
     {error ? <><p role="alert" className="pool-settings-error">{error}</p><Button size="sm" onClick={() => setError('')}>Retry saving</Button></> :
       <p role="status" className="pool-settings-status">{pending ? 'Saving…' : dirty ? 'Waiting to save…' : saved ? 'Settings saved' : 'All changes saved'}</p>}
 

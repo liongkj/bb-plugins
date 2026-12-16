@@ -67,13 +67,32 @@ UUID is aligned with the selected OAuth account. Use `bb pool config` to
 inspect the full routing configuration and
 `bb pool config set <key> <value>` to update one value. The upstream URL keys
 are QA-only overrides; `switchThreshold` must be greater than 0 and at most 1.
-`routingStrategy` is `sequential` by default; `balanced` sends new
-conversations and failover to the eligible account with the most quota to spend
-before its reset, while existing conversations stay pinned.
 
-Accounts run sequentially per provider: lower priority numbers first, with ties
-following the order accounts were added. New conversations use the current
-account until it reaches the switch threshold or fails; the pool then advances
+Choose a strategy in **Routing** or run
+`bb pool config set routingStrategy five-hour-first`. The CLI accepts four values.
+
+- `sequential` (default) follows the priority order described below.
+- `balanced` weighs unused weekly quota, time until reset, short-window usage
+  and requests in progress.
+- `five-hour-first` (**Use 5-hour mode first**) prefers the earliest upcoming
+  5-hour reset within the best eligible tier. A reported 5-hour reset or an
+  explicit 300-minute window takes precedence over unknown or past resets.
+  Load balancing breaks ties and applies when no such reset is known.
+- `smart-hybrid` (**Smart hybrid**) boosts the balanced score as unused
+  5-hour quota approaches its reset. The multiplier is
+  `1 + remaining quota fraction × elapsed time fraction`. For example, with
+  75% left and one hour until reset, the multiplier is 1.6. It never exceeds
+  2, so a busy account or one with little weekly quota can still lose to an
+  account with a later reset. Expired windows and those missing a reset time
+  or usage percentage receive no boost. Rest days affect weekly calculations
+  only. Enable this mode with `bb pool config set routingStrategy smart-hybrid`.
+
+Strategies govern new conversations and failover. Existing conversations
+stay pinned while eligible.
+
+Sequential routing starts with the lowest priority number for each provider.
+Ties follow the order in which accounts were added. New conversations use the current
+account until it reaches the switch threshold or fails. The pool then advances
 to the next eligible account and wraps at the end. It keeps using that fallback
 even when an earlier account recovers. Existing conversations stay pinned while
 their account remains eligible. Short temporary rate limits wait on the same

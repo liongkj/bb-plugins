@@ -97,7 +97,7 @@ export class AccountEgress {
     await this.proxySecrets.write(secretRef,u.href);
     u.username='';u.password='';
     const ref={id:'proxy-'+secretRef,version:1};
-    await this.configure({...ref,label:('Прокси '+u.hostname).slice(0,120),hostIds:[host],transport:'http-connect',endpoint:u.href,secretRef,failure:'closed'});
+    await this.configure({...ref,label:('Proxy '+u.hostname).slice(0,120),hostIds:[host],transport:'http-connect',endpoint:u.href,secretRef,failure:'closed'});
     await this.bind(accountId,ref);
   }
   bind(accountId:string,ref:z.infer<typeof refSchema>|null){return this.update(async()=>{

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { apiKeyMessage } from "./api-key-errors.js";
 import type { PoolKvStorage } from "./core-storage.js";
 import {
   accountSchema,
@@ -290,7 +291,7 @@ export class AccountStore {
         ? account.accountUuid === identity.accountUuid
         : account.email !== null && identity.email !== null && account.email.toLowerCase() === identity.email.toLowerCase();
       if (!matches)
-        throw new Error("Signed in to a different account.");
+        throw new Error("Signed in to a different account. Sign in with the selected subscription.");
       const updated = accountSchema.parse({
         ...account,
         email: identity.email,
@@ -307,7 +308,7 @@ export class AccountStore {
         try {
           await this.writeSecret(id, previousSecret);
         } catch {
-          throw new Error("Authorization persistence and rollback failed; repair storage and sign in again.");
+          throw new Error("Could not save or restore authorization. Check storage and sign in again.");
         }
         throw error;
       }
@@ -811,6 +812,17 @@ const EMPTY_QUOTA = {
   error: null,
 };
 
+// Older installs saved localized authentication errors until the next sign-in.
+// Keep the error code and OAuth diagnostics without rewriting unrelated provider text.
+function storedAccountError(error: string | null): string | null {
+  if (!error || !/\p{Script=Cyrillic}/u.test(error)) return error;
+  if (error.startsWith("[API_KEY_EXPIRED] ")) return apiKeyMessage(true);
+  if (error.startsWith("[API_KEY_REJECTED] ")) return apiKeyMessage(false);
+  if (error.startsWith("[OAUTH_REAUTH_REQUIRED] "))
+    return error.replace(/[\p{Script=Cyrillic} ]+ \/ Sign in again\./u, " Sign in again.");
+  return error;
+}
+
 export class QuotaStore {
   constructor(private readonly db: Database.Database, private readonly now = Date.now) {}
 
@@ -870,7 +882,7 @@ export class QuotaStore {
       ...(row.provider_budget_evidence_json == null ? {} : { providerBudgetEvidence: JSON.parse(row.provider_budget_evidence_json) }),
       observedAt: row.observed_at,
       heldUntil: row.held_until,
-      error: row.error,
+      error: storedAccountError(row.error),
     });
   }
 

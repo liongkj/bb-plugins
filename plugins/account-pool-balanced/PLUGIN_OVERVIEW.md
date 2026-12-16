@@ -1,18 +1,43 @@
 ## Features
 
-The pool selects an account for each request and displays quota usage and reset dates and times (MSK). Account cards also show the number of successful requests through the pool since version 0.4.2 was installed; this is not the provider's remaining quota. Sequential and balanced strategies, primary and reserve accounts, and individual usage caps are supported. Supported adapters include Claude, Codex, Kimi, Z.AI, OpenCode Go, Cursor, Devin Local CLI and Grok. Grok Code subscriptions can be added through the official CLI (`bb pool account add --provider grok --login`) or an xAI API key. Secrets remain on the pool server; ACP sessions receive only a scoped pool token. Grok and Devin do not yet expose numerical quota telemetry in the shared Usage panel. Each Devin CLI invocation is pinned to one PAT; switching occurs on a new invocation after an account is limited.
+The pool selects an account for each request and displays quota usage and
+reset times in Moscow time (MSK). Account cards also count successful requests
+through the pool since version 0.4.2. The provider tracks remaining quota
+separately. You can configure primary and reserve accounts, individual spending
+caps and four [routing strategies](skills/account-pool/references/accounts-and-routing.md).
+**Sequential** follows account priority. **Load balancing** weighs remaining
+quota, reset times and current load. **Use 5-hour mode first** prefers the
+eligible account whose 5-hour quota resets soonest, with load balancing for
+ties or missing reset data. **Smart hybrid** gives more weight to unused
+5-hour quota as its reset approaches while still considering weekly quota and
+active requests.
+
+Supported adapters include Claude, Codex, Kimi, Z.AI, OpenCode Go, Cursor,
+Devin Local CLI and Grok. Add Grok Code subscriptions through the official CLI
+(`bb pool account add --provider grok --login`) or with an xAI API key. The pool
+server stores the secret and issues only a scoped pool token to ACP sessions.
+Grok and Devin lack numeric quota telemetry and are omitted from the shared
+Usage panel. Each Devin CLI process uses one personal access token. After an
+account hits a limit, the next launch can switch accounts.
 
 ## Local setup
 
-Accounts are added in the installed BB application. Secrets, account order, thresholds and routing remain on the user's server and are not distributed through the marketplace. New users start with an empty pool. Individual threads can bypass the pool and use their own authentication.
+Add accounts in your BB installation. Secrets, account order, thresholds and
+routing stay on your server. Marketplace installations start with an empty
+pool. Individual threads can bypass the pool and use their own credentials.
 
 ## Requirements
 
-BB 0.46.1 or later, Node/npm for installation from Git, and provider accounts you are authorized to use. Subscriptions and APIs are billed separately; the plugin does not increase account limits. Model availability is determined by the provider.
+Use BB 0.46.1 or later, Node.js and npm for Git installations, and provider
+accounts you have permission to use. Subscriptions and API charges are separate.
+The provider controls account limits and model availability.
 
 ## Commands
 
-Settings are available in the UI and through `bb pool --help`. See [External clients](docs/external-clients.md) for Devin CLI and other external clients. Check status with `bb pool status` and update with `bb plugin update account-pool-balanced`. Do not enable the built-in Account Pooler at the same time: both use the `bb pool` command.
+Use the settings interface or `bb pool --help`. See [External clients](docs/external-clients.md)
+for Devin CLI and other clients. Check status with `bb pool status` and update
+with `bb plugin update account-pool-balanced`. Keep the built-in Account Pooler
+disabled because both plugins register `bb pool`.
 
 `bb pool browser open <id|email|label> [--url <https-url>]` opens a persistent Helium account browser named `<Provider> · <email>`. Without a destination (including `about:blank`), Pooler requests Helium's native last-session restore and does not add an empty tab. New profiles without a saved session use the browser's normal startup page. An explicit HTTPS URL opens alongside the restored session. Before the first managed launch after upgrading, while Helium is fully closed, Pooler enables native last-session restore once for each managed profile (including secondary profiles opened later). It preserves other preferences, history, cookies and saved sessions. Later manual startup preference changes are respected; Helium decides which saved windows/tabs can be restored. URLs accept HTTPS without embedded credentials; command output shows only the site origin. `POOL_BROWSER_EXECUTABLE` overrides the Helium binary.
 
@@ -34,15 +59,18 @@ Use the provider UI for manual login, billing and [saved resets](docs/saved-rese
 
 ## Plugin-only network protection
 
-After upgrading VPN Guard to 0.1.2 and Pooler to 0.4.14, enable `bb pool config set vpnGuardEnabled true` (the Enforce VPN Guard checkbox). Select the pool server machine in Guard. During a manual block or when Guard is unavailable, protected pool calls receive a temporary local 503; existing requests and streams are canceled at the next check. Kimi and Z.AI remain independent. Without the linkage, manual blocking controls only BB threads.
+After updating VPN Guard to 0.1.2 and Pooler to 0.4.14 or later, enable
+**Enforce VPN Guard** or run `bb pool config set vpnGuardEnabled true`.
+Select the pool server machine in Guard. A manual block or an unavailable
+Guard causes protected requests to receive a temporary local 503. Pooler
+cancels requests and streams in progress at the next check. Kimi and Z.ai
+remain independent. Without the integration, manual blocks affect only BB threads.
 
-Enable the persisted Pooler linkage after upgrading both plugins. Guard covers Cursor/Devin Pool aliases and supplies an uncached network decision for the pool server. Missing/malformed/timed-out Guard fails closed for protected owned traffic. No BB build or system firewall changes; direct/native Send-now and independent maintenance remain outside the strict guarantee. [guarantees and limits](../../docs/vpn-plugin-protection-limits.md).
+Enable the persisted Pooler linkage after upgrading both plugins. Guard covers Cursor/Devin Pool aliases and supplies an uncached network decision for the pool server. Missing/malformed/timed-out Guard fails closed for protected owned traffic. No BB build or system firewall changes; direct/native Send-now and independent maintenance remain outside the strict guarantee. [Guarantees and limits](../../docs/vpn-plugin-protection-limits.md).
 
 Devin quota collection is not implemented. Its accounts remain available for routing but are omitted from the shared Usage inventory; stale quota-resource requests fail explicitly without a provider call.
 
 [Unified protection](../../docs/unified-protection.md): VPN evidence /2, optional automation controller, independent pause reasons and explicit recovery. Strict mode and controller integration default off.
-
-The automation controller is not required for Pooler or its integration with VPN Guard and is not included in the public plugins. It is only needed for additional schedule management.
 
 An automation controller is not required for Pooler or its VPN Guard linkage and is not bundled with the public plugins. It is only needed for optional scheduler control.
 
@@ -50,15 +78,17 @@ An automation controller is not required for Pooler or its VPN Guard linkage and
 
 Automatic recovery uses ordinary BB admission and preserves manual blocks and newer user activity. See [recovery policy](../../docs/pool-errors.md).
 
-[Account in the thread header](docs/account-identities.md): shows the email or saved label of the subscription actually used, across all providers. API-key account emails can be configured in the account card; OAuth email comes from the provider.
+[Thread header account](docs/account-identities.md) shows the email or saved
+name of the subscription actually used for each provider. Enter an email in
+the account card for API keys. OAuth providers supply the email automatically.
 
 Project-bound Codex budget clients can use the [versioned budget evidence endpoint](docs/codex-budget.md).
 
+## Updating Pooler
 
-Start an update with the Update Pooler button. A single process pauses
-BB sessions and model requests from all pool clients, including external automations,
-creates a verified backup, installs the release and validates configuration.
-It then releases only its own pause and resumes the stopped sessions.
-The pause and operation state persist across plugin reloads; requests are not
-automatically replayed. For details and recovery, see the
-[update process](../../scripts/UPGRADE-POOL.md#update-from-the-pool-interface).
+Choose **Update Pooler** to pause BB sessions and model requests from all pool
+clients, including external automations. The updater creates a verified backup,
+installs the release and checks settings. It then lifts its own pause and
+resumes the affected sessions. The pause and operation state survive plugin
+reloads. Requests are never replayed automatically. See the
+[update and recovery procedure](../../scripts/UPGRADE-POOL.md#update-from-the-pool-interface).

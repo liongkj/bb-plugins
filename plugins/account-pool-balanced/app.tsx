@@ -207,6 +207,13 @@ function configDrafts(config: AccountPoolConfig): Record<ConfigField, string> {
 function percent(value: number | null): string {
   return value === null ? "—" : `${Math.round(value * 100)}%`;
 }
+const ROUTING_DESCRIPTIONS: Record<AccountPoolConfig["routingStrategy"], string> = {
+  sequential: "Use the current account until it becomes unavailable, then switch in priority order.",
+  balanced: "Balance new conversations using weekly quota, time until reset and current load.",
+  "five-hour-first": "New conversations use the account whose 5-hour quota resets soonest. Load balancing breaks ties and applies when no reset time is known.",
+  "smart-hybrid": "Balance weekly quota and current load, giving extra weight to unused 5-hour quota as its reset approaches.",
+};
+
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function daysOffSummary(restDays: readonly number[]): string {
@@ -1718,22 +1725,32 @@ function AccountPoolSettings() {
           Routing
         </div>
         <div className="divide-y divide-border border-t border-border">
-          <ConfigFieldRow
-            label="Load balancing"
-            description="New conversations use the account with the largest remaining weekly quota. When disabled, accounts are selected by priority."
-            error={null}
-          >
-            <Switch
-              checked={config?.routingStrategy === "balanced"}
-              disabled={config === null || pending !== null}
-              aria-label="Load balancing"
-              onCheckedChange={(enabled) =>
-                void saveRouting({
-                  routingStrategy: enabled ? "balanced" : "sequential",
-                })
-              }
-            />
-          </ConfigFieldRow>
+          <fieldset className="min-w-0 py-2.5">
+            <legend className="sr-only">Routing strategy</legend>
+            <div className="flex flex-wrap gap-x-5 gap-y-2">
+              {([
+                ["sequential", "Sequential"],
+                ["balanced", "Load balancing"],
+                ["five-hour-first", "Use 5-hour mode first"],
+                ["smart-hybrid", "Smart hybrid"],
+              ] as const).map(([value, label]) => (
+                <label key={value} className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="radio"
+                    name="pool-routing-strategy"
+                    value={value}
+                    checked={config?.routingStrategy === value}
+                    disabled={config === null || pending !== null}
+                    onChange={() => void saveRouting({ routingStrategy: value })}
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+            <p className="mt-1.5 text-xs text-muted-foreground">
+              {ROUTING_DESCRIPTIONS[config?.routingStrategy ?? DEFAULT_ACCOUNT_POOL_CONFIG.routingStrategy]}
+            </p>
+          </fieldset>
           <div className="py-2.5">
             <div className="text-sm text-foreground">Drain windows</div>
             <div className="mt-0.5 text-xs text-muted-foreground">
