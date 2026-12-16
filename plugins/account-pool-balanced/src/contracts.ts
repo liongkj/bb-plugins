@@ -38,7 +38,7 @@ const switchThresholdSchema = z
   .max(1, "Must be at most 1.");
 
 
-export const routingStrategySchema = z.enum(["sequential", "balanced"]);
+export const routingStrategySchema = z.enum(["sequential", "balanced", "five-hour-first", "smart-hybrid"]);
 
 export const accountRoleSchema = z.enum(["primary", "reserve"]);
 

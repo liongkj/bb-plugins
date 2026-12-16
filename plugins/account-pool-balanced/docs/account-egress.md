@@ -1,137 +1,148 @@
-# Выходной профиль аккаунта
+# Account egress profiles
 
-## Подготовленное native исполнение
+## Prepared native execution
 
-У `bb pool native configure <executor-json>` есть необязательный серверный
-`execution`: `runtimeId`, `gatewayId`, `runtimeSha256` (64 lowercase hex) и
-`profile: {id, version}`. Профиль должен уже существовать и поддерживать host
-executor. По умолчанию эта возможность не настроена и ничего не включает.
-Хэш относится к точному приватному preparation manifest доверенного исполнителя,
-включая runtime files/toolchain, workspace, собственный профиль и gateway.
+The server accepts an optional `execution` object in
+`bb pool native configure <executor-json>`. It contains `runtimeId`, `gatewayId`,
+`runtimeSha256` (64 lowercase hexadecimal characters) and `profile: {id, version}`.
+The profile must already exist and support the executor host. The feature is
+off by default. The hash covers the trusted executor's exact private preparation
+manifest, including runtime files, toolchain, workspace, dedicated profile and
+gateway.
 
-Аутентифицированный `/native/agy` возвращает снимок `binding` только для такого
-executor: schema `bb-account-pool/native-execution/1`, leaseId/sessionId,
-executorId/accountId/hostId, runtime/gateway/hash/profile, kind и server caller.
-Acquire и heartbeat повторно проходят прежний admission. Каталог не получает
-право задачи; после restart/expiry неопределённый слот не объявляется свободным.
-Изменение занятого executor запрещено; snapshot не подменяется текущими labels.
+Authenticated `/native/agy` requests receive a `binding` snapshot only for a
+prepared executor. The snapshot uses schema `bb-account-pool/native-execution/1`
+and includes leaseId, sessionId, executorId, accountId, hostId, runtime, gateway,
+hash, profile, kind and server caller. Acquisition and heartbeat repeat the
+usual admission checks. Catalog access grants no task rights. A slot with an
+uncertain state stays reserved after restart or expiry. A busy executor cannot
+be changed. The snapshot retains the original values even if labels change.
 
-Доверенный native launcher должен сверить grant с подготовленной средой до Popen
-и отправки, закрывать канал между prompt и при утрате lease. Имя, URL или env
-клиента прав не дают. Реестр подтверждает назначение, не измеряет удалённый IP
-и не доказывает, что официальный протокол работает через CONNECT. Неподготовленный
-launcher отказывает, а не игнорирует серверную привязку. Native модель и tools
-должны использовать одну ограниченную среду; хостовая сеть BB остаётся прежней.
-Секреты, пути профилей и unlock в response отсутствуют. Live AGY, отдельный
-keyring, удалённый транспорт и активация требуют отдельной операционной приёмки.
+The trusted native launcher must check the grant against the prepared environment
+before Popen and before sending. It must close the channel between prompts and
+when the lease is lost. Client names, URLs and environment variables grant no
+rights. The registry confirms the assignment only. It does not measure the
+remote IP or verify that the official protocol works through CONNECT. A launcher
+without the prepared environment must reject the server binding. The native
+model and its tools must share one restricted environment. BB host networking
+stays unchanged. The response omits secrets, profile paths and unlock data.
+Live AGY, a separate keyring, remote transport and activation each require
+separate operational validation.
 
-## Центральные HTTP-клиенты
+## Central HTTP clients
 
-Для нового разговора Pooler выбирает аккаунт по прежней политике. Для центральных Claude/Codex
-сервер затем получает назначенный профиль из своего реестра, а не из клиентского
-заголовка или названия модели. Тот же транспорт получает доступная проверка квот
-и обновление токена. Guard, проектные ограничения, выданное назначение клиента,
-opt-ins, квоты, общая очередь и интервал начала запросов остаются обязательными.
-Наблюдение quota headers и Retry-After сохраняется также при отказе маршрута.
+Pooler selects an account for a new conversation using the configured routing
+policy. For centrally routed Claude and Codex requests, the server looks up
+the assigned profile in its own registry. Client headers and model names cannot
+select a profile. Available quota checks and token refreshes use the same
+transport. Guard, project restrictions, client assignments, opt-ins, quotas,
+the shared queue and request pacing all continue to apply. Pooler still reads
+quota headers and Retry-After on route failures.
 
-Профиль версии 1 поддерживает один тип: SSH LocalForward к HTTPS CONNECT gateway.
-Endpoint — только loopback HTTP-порт без пароля; это транспорт туннеля, TLS модели
-не перехватывается. DNS и публичный IPv4 разрешает доверенный gateway на узле;
-IPv6 и обход через NO_PROXY/direct запрещены. Глобальное окружение BB не меняется.
-Сеть инструментов, Git и пакетов не перенаправляется этим серверным dispatcher.
+Version 1 supports SSH LocalForward to an HTTPS CONNECT gateway. The endpoint
+must be a loopback HTTP port without a password. The tunnel passes through the
+model connection's TLS traffic. The trusted gateway on the node handles DNS
+and public IPv4 resolution. IPv6, NO_PROXY bypasses and direct fallback are
+disabled. The global BB environment stays unchanged. This server dispatcher
+leaves tools, Git and package traffic on their existing routes.
 
-В существующей карточке аккаунта выбирается профиль, показываются версия,
-поддержанные хосты и предел проверки. Настройка доступна также через штатный CLI:
+Select a profile in the account card to see its version, supported hosts and
+verification limits. The CLI also supports these operations.
 
-- `bb pool egress status --json` — реестр, привязки и закреплённые разговоры.
-- `bb pool egress configure <profile-json>` — добавить неизменяемую версию.
-- `bb pool egress bind <account-id> <profile-id> <version>` — новые разговоры аккаунта.
-- `bb pool egress unbind <account-id>` — вернуть новые разговоры к прежнему маршруту.
+- `bb pool egress status --json` lists the registry, bindings and pinned conversations.
+- `bb pool egress configure <profile-json>` adds an immutable version.
+- `bb pool egress bind <account-id> <profile-id> <version>` sets the profile for new conversations.
+- `bb pool egress unbind <account-id>` restores the previous route for new conversations.
 
-Шаблон JSON: id/version/label/node/hostIds/transport=ssh-connect,
-endpoint=http://127.0.0.1:19081, dns=remote, ipv4=true, ipv6=false,
-failure=closed, expectedExit=["192.0.2.1"], assurance=proxy-enforced.
-expectedExit описывает ожидаемый адрес, а не результат проверки. Ни доступность
-узла, ни реальный публичный адрес, ни ответ модели автоматически не измеряются.
+A profile contains id, version, label, node, hostIds, `transport=ssh-connect`,
+`endpoint=http://127.0.0.1:19081`, `dns=remote`, `ipv4=true`, `ipv6=false`,
+`failure=closed`, `expectedExit=["192.0.2.1"]` and `assurance=proxy-enforced`.
+The expected exit is a configuration value. Pooler does not automatically test
+node availability, the actual public address or the model response.
 
-Начатый запрос и закреплённый разговор сохраняют account/version. Привязки
-разговоров сохраняются в хранилище и после перезапуска сервера. Ошибка назначенного
-профиля не разрешает выбирать другой аккаунт. Сохранённый assigned pin проверяется
-до обычного selector, включая истечение его 30-минутного affinity TTL и restart.
-Прежний аккаунт повторно проходит обычные family/project/purpose, opt-in, расписание,
-квоты и reserve-проверки. Недоступный или неподходящий аккаунт даёт отказ до отправки;
-Guard, очередь, cooldown и pacing также проверяются прежним путём перед отправкой.
-Новая версия профиля или unbind не меняют сохранённый pin. Ошибка назначенного
-транспорта, HTTP-отказ и прерывание потока не создают replay, смену аккаунта или
-маршрута. Регистр ограничен 4096 решениями и 240 KiB JSON с запасом до
-границы SDK KV 256 KiB. При исчерпании новые назначенные CONNECT-разговоры
-отказывают без direct fallback; тёплые записи не вытесняются.
-Обычный неназначенный трафик продолжает работать и не расходует новую квоту:
-перед прекращением записи его снимков сохраняется запрет новых назначений.
-Этот запрет переживает restart; восстановление назначения требует согласованного
-завершения старых разговоров и подготовки свежего регистра, автоматического reset нет.
-Разговор, начатый до назначения профиля, сохраняет прежний
-маршрут также после назначения и перезапуска; новый профиль получают новые разговоры.
-Неназначенный разговор сохраняет прежнюю политику выбора и failover Pooler;
-он остаётся без профиля и при выборе другого аккаунта после нового назначения. Другие
-провайдеры не занимают этот регистр и не блокируются его заполнением.
-Настройка не удаляет провайдеры или модели и не включает аккаунты/расписания.
+Requests in progress and pinned conversations keep their account and profile
+version. Pins survive server restarts. An assigned profile failure cannot trigger
+account switching. Pooler checks a stored assignment before ordinary selection,
+even after the 30-minute affinity timeout or a restart. The original account
+must still pass model family, project, purpose, opt-in, schedule, quota and
+reserve checks. If unavailable or ineligible, the request fails before sending.
+Guard, queuing, cooldown and pacing checks still apply before dispatch.
+A profile update or unbind leaves stored pins intact. Assigned transport errors,
+HTTP failures and interrupted streams never trigger replay or a change of
+account or route.
 
-Доставка должна проходить после отдельного GO с проверкой активных операций:
-разговоры, начатые до установки этой версии, сначала завершаются на старом
-маршруте. Новый туннель проверяют без provider credentials, затем назначают
-одному разрешённому аккаунту. Для отката новые разговоры возвращают штатным CLI,
-старый транспорт держат до окончания закреплённых разговоров. Автоматического
-перезапуска работающего пула нет.
+The registry holds up to 4,096 decisions and 240 KiB of JSON, leaving room
+under the SDK KV limit of 256 KiB. At capacity, new assigned CONNECT conversations
+fail without direct fallback. Existing entries stay in place. Ordinary unassigned
+traffic continues without using additional capacity. Before Pooler stops recording
+snapshots for that traffic, it persists a block on new assignments. The block
+survives restarts. To resume assignments, coordinate the end of old conversations
+and prepare a fresh registry. There is no automatic reset.
 
-Официальный AGY этим центральным транспортом не поддержан: модельный протокол
-и наследование proxy инструментами не доказаны. Его действующий native admission
-и вход не меняются; выбор профиля для него недоступен. Поддержка native выхода
-требует отдельной проверки официального клиента и согласованного окна владельца.
+Conversations started before a profile assignment retain their old route across
+restarts. Only new conversations receive the new profile. Unassigned conversations
+keep the normal selection and failover rules and stay unassigned even after
+switching accounts. Other providers use no registry capacity and remain available
+when it fills. Configuring a profile leaves providers, models, account enablement
+and schedules unchanged.
 
-## HTTP/HTTPS-прокси отдельного аккаунта
+Before rollout, obtain separate approval and check active operations. Finish
+existing conversations on their original route. Test a new tunnel without
+provider credentials, then assign it to one approved account. To roll back,
+restore the default route for new conversations through the CLI and keep the old
+transport running until pinned conversations finish. Pooler does not restart
+automatically.
 
-В настройках аккаунта Claude или Codex есть поле «HTTP/HTTPS-прокси аккаунта».
-Оператор вводит URL, при необходимости с Basic-авторизацией. SOCKS, URL с путём,
-query/fragment и IPv6-литералы не принимаются. Пароль не возвращается в статус,
-список профилей или provider environment: сервер сохраняет его отдельным файлом
-с правами 0600 в каталоге 0700. Для смены пароля сохраняют новый URL: создаётся
-новый неизменяемый профиль. Старый нужен начатым разговорам до их завершения.
+The official AGY client does not support this central transport. Its model
+protocol and tool proxy inheritance remain unverified. Native admission and
+sign-in stay unchanged and profile selection is unavailable. Native egress
+support requires separate testing with the official client and an agreed
+maintenance window.
 
-Операторский RPC `egress.proxy` принимает `{accountId, url}` и назначает профиль
-данному аккаунту на серверном хосте. Не передавайте секретный URL через CLI
-аргументы или чат. Для удаления назначения используют существующий выбор
-«Текущий маршрут Pooler»; это меняет только новые разговоры.
+## Per-account HTTP/HTTPS proxy
 
-CONNECT-транспорт явно назначен каждому запросу: `HTTP_PROXY`, `HTTPS_PROXY`,
-их строчные варианты и `NO_PROXY=*` окружения сервера не могут подменить его
-или разрешить прямой обход. Ошибка прокси закрывает запрос без смены аккаунта
-и повторной отправки. Проверки VPN/Guard, проектов, квот и расписаний сохраняются.
-HTTP и HTTPS в адресе обозначают соединение с прокси; TLS к провайдеру проверяется
-обычным способом, отключения проверки сертификатов нет. DNS имени прокси
-разрешает сервер Pooler; имя назначения передаётся CONNECT-прокси.
+In the Claude or Codex account settings, enter a URL in **Account HTTP/HTTPS
+proxy**. Basic authentication is optional. Pooler rejects SOCKS, URLs containing
+a path, query or fragment, and IPv6 literals. The password stays out of status
+responses, profile lists and the provider environment. The server saves it in
+a separate file with mode 0600 inside a directory with mode 0700. To change a
+password, save the new URL. This creates a new immutable profile. The old profile
+must remain available until existing conversations finish.
 
-### Запуск Claude из BB
+The operator RPC `egress.proxy` accepts `{accountId, url}` and assigns the profile
+to that account on the server host. Keep secret URLs out of CLI arguments and
+chat. Select **Current Pooler route** to remove the assignment for new conversations.
 
-Официальная документация: <https://code.claude.com/docs/en/network-config#environment-variables>.
-Claude поддерживает HTTP/HTTPS и Basic auth, не SOCKS. Строчные переменные имеют
-приоритет. Это описание поддержки, а не требование всегда использовать прокси.
+Each request explicitly uses its assigned CONNECT transport. The server's
+`HTTP_PROXY`, `HTTPS_PROXY`, lowercase equivalents and `NO_PROXY=*` cannot
+override it or allow direct access. Proxy failure ends the request without
+account switching or replay. VPN, Guard, project, quota and schedule checks
+remain in force. HTTP and HTTPS in the URL describe the connection to the proxy.
+Provider TLS certificates are verified as usual. The Pooler server resolves
+the proxy hostname and passes the destination name to the CONNECT proxy.
 
-В режиме Pooler локальный Claude получает `ANTHROPIC_BASE_URL` и отдельный
-`ANTHROPIC_AUTH_TOKEN` через штатный resolver BB при запуске/возобновлении и
-получении моделей, включая удалённые хосты. Аккаунт выбирается сервером после
-запроса клиента. Поэтому персональный URL прокси НЕ копируется в HTTP_PROXY
-локального процесса: это перенаправило бы соединение с самим BB и раскрыло бы
-пароль в событиях `provider.env-resolved`. Pooler передаёт настройки выбранного
-аккаунта напрямую CONNECT dispatcher при модельных запросах, квотах и refresh.
+### Launching Claude from BB
 
-Эта функция не настраивает прямой Claude вне Pooler, браузерный OAuth до создания
-аккаунта, сеть инструментов/MCP, телеметрию локального клиента и фонового supervisor
-Claude. Для таких процессов нужны отдельные настройки хоста и отдельная приёмка;
-глобальные пользовательские settings.json здесь не изменяются. Локальные сетевые
-переменные для доступа к серверу BB остаются политикой хоста.
+[Claude's network configuration](https://code.claude.com/docs/en/network-config#environment-variables)
+covers optional HTTP/HTTPS proxies and Basic authentication. SOCKS is unsupported.
+Lowercase environment variables take precedence.
 
-Перед подключением нового аккаунта требуются рабочий адрес прокси, проверка
-выхода и минимальный живой запрос через него. Сохранённый профиль сам по себе
-не доказывает работоспособность, нужную страну выхода или доступность аккаунта.
-Существующий VPN Guard продолжает требовать собственное разрешение.
+In Pooler mode, the local Claude process receives `ANTHROPIC_BASE_URL` and a
+separate `ANTHROPIC_AUTH_TOKEN` through BB's standard resolver at launch, resume
+and model discovery, including on remote hosts. The server selects the account
+after receiving the client request. Copying the account proxy URL into the
+local process's `HTTP_PROXY` would redirect the connection to BB itself and
+expose the password in `provider.env-resolved` events. Pooler sends the selected
+account's settings directly to the CONNECT dispatcher for model requests, quota
+checks and token refreshes.
+
+This feature leaves direct Claude sessions outside Pooler, browser OAuth before
+account creation, tool and MCP networking, local client telemetry and the Claude
+background supervisor unchanged. These processes need their own host settings
+and validation. Global user settings.json stays unchanged. Local network variables
+for access to the BB server remain under host control.
+
+Before connecting a new account, verify the proxy address and exit and send a
+minimal live request through the proxy. A saved profile alone cannot confirm
+connectivity, the exit country or account availability. VPN Guard still requires
+its own authorization.

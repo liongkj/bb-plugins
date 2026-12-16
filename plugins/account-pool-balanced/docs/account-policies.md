@@ -1,29 +1,29 @@
+### Account-specific rules
 
-### Индивидуальные правила аккаунта
+Open an account card and turn on **Account-specific settings**. Changes save
+automatically after a short pause. Wait for **Settings saved** before closing
+the card. If saving fails, choose **Retry saving**.
 
-Откройте карточку аккаунта и включите **Индивидуальные настройки**. Изменения
-сохраняются автоматически после короткой паузы ввода. Перед закрытием карточки
-дождитесь статуса «Настройки сохранены»; при ошибке доступна кнопка повторной
-попытки. Для 5-часовой
-и недельной квот задаётся доля, которую нужно **оставить**: 50% означает, что пул
-перестанет отправлять новые запросы после расхода половины квоты. Пустое поле
-наследует общий порог переключения. Контроль 5 часов скрыт, если такое окно не
-известно провайдеру. Недельная защита также учитывает недельные квоты семейств
-моделей. Приоритет и роль меняются через существующее меню аккаунта; они не
-отменяют защиту остатка. Недельный прогрессивный потолок может остановить расход
-раньше личного порога.
+For each 5-hour and weekly quota, enter the percentage to **preserve**. For
+example, 50% stops new requests once the account has used half its quota.
+Clear the field to inherit the pool's switch threshold. The 5-hour control
+appears only when the provider reports that window. Weekly protection also
+covers model families with separate weekly quotas. Changing priority or role
+in the account menu leaves these protections in place. A progressive weekly
+cap can stop usage earlier.
 
-Личное расписание задаёт разрешённые дни и интервалы в выбранном часовом поясе.
-Для 20:00–08:00 выбранный день относится к началу интервала. Конец интервала
-исключён. Пустое расписание не разрешает новые запросы; выключенное расписание
-разрешает работу круглосуточно. Оно действует и для основных, и для резервных
-аккаунтов. Для резерва можно переопределить число рабочих часов до недельного
-сброса, когда он начинает использоваться вместе с основными аккаунтами; общие
-выходные продолжают применяться к этому расчёту.
+The account schedule specifies allowed days and intervals in the selected time
+zone. For an overnight interval such as 20:00–08:00, select the day it starts.
+The end time is exclusive. An empty schedule blocks new requests. Turning off
+the schedule allows requests at any time. Schedules apply to primary and
+reserve accounts. For a reserve account, you can override how many working
+hours before the weekly reset it joins the primary accounts. The pool's rest
+days still apply.
 
-Выключение индивидуальных настроек сохраняет значения, но возвращает общие
-пороги и доступность. Режим **Использовать до исчерпания** временно отменяет
-защиту квот, сохраняя расписание. После первого исчерпанного лимита личные
-пороги снова действуют. Оценка основана на последних квотах провайдера, включая
-расход вне пула; уже выполняющиеся запросы не прерываются. Это не отдельный
-счётчик расходов клиента и не гарантия точного остатка при параллельной работе.
+Turning off account-specific settings preserves the saved values and restores
+the shared thresholds and availability rules. **Use until exhausted** temporarily
+overrides quota protection and the schedule within the account's allowed
+projects. The first exhausted limit restores the saved rules. Estimates use
+the provider's latest quotas, including usage outside the pool. Requests in
+progress continue, so concurrent usage can leave less quota than requested.
+The pool does not maintain a separate spending counter for each client.

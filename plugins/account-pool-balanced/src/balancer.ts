@@ -1,8 +1,8 @@
 import { reserveHours, scheduleAllows } from "./account-policy.js";
-import type { AccountPolicy } from "./contracts.js";
-import type { AccountQuota } from "./contracts.js";
+import type { AccountPolicy, AccountPoolConfig, AccountQuota } from "./contracts.js";
 
 const MINUTE_MS = 60 * 1_000;
+const FIVE_HOUR_MS = 5 * 60 * MINUTE_MS;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const WEEK_MS = 7 * DAY_MS;
 const MIN_REMAINING_MS = 15 * MINUTE_MS;
@@ -98,7 +98,7 @@ function quotaWindows(quota: AccountQuota, now: number): QuotaWindow[] {
     if (resetAt !== null && resetAt <= now) return;
     windows.push({ utilization: clampFraction(utilization), resetAt, lengthMs });
   };
-  include(quota.fiveHourUtilization, quota.fiveHourResetAt, 5 * 60 * MINUTE_MS);
+  include(quota.fiveHourUtilization, quota.fiveHourResetAt, FIVE_HOUR_MS);
   include(quota.sevenDayUtilization, quota.sevenDayResetAt, WEEK_MS);
   for (const window of quota.limitWindows) {
     if (window.windowMinutes === null) continue;
@@ -146,17 +146,42 @@ function sessionFactor(windows: QuotaWindow[]): number {
   return (1 - session.utilization) / (1 - SESSION_SOFT_CEILING);
 }
 
+// Boost unused quota as the window elapses. Limit the multiplier to 2 so
+// a reset seconds away cannot overwhelm weekly scarcity or current load.
+function fiveHourBoost(windows: QuotaWindow[], now: number): number {
+  const session = busiest(windows.filter(w => w.lengthMs === FIVE_HOUR_MS && w.resetAt !== null));
+  if (session?.resetAt == null) return 1;
+  const elapsed = clampFraction(1 - (session.resetAt - now) / FIVE_HOUR_MS);
+  return 1 + (1 - session.utilization) * elapsed;
+}
+
+type RankedStrategy = Exclude<AccountPoolConfig["routingStrategy"], "sequential">;
+
 export function balanceScore(
   quota: AccountQuota,
   inFlight: number,
   now: number,
   week: WorkWeek = CALENDAR_WEEK,
+  strategy: RankedStrategy = "balanced",
 ): number {
   const windows = quotaWindows(quota, now);
+  const boost = strategy === "smart-hybrid" ? fiveHourBoost(windows, now) : 1;
   return (
-    (weeklyUrgency(windows, now, week) * sessionFactor(windows)) /
+    (weeklyUrgency(windows, now, week) * sessionFactor(windows) * boost) /
     (1 + IN_FLIGHT_WEIGHT * inFlight)
   );
+}
+
+// Eligibility (including account-specific limits) has already been checked.
+// A reset can be known even if the provider omitted the utilization percentage.
+function nextFiveHourReset(quota: AccountQuota, now: number): number {
+  const reset = quota.fiveHourResetAt;
+  let earliest = reset !== null && reset > now ? reset : Infinity;
+  for (const window of quota.limitWindows) {
+    if (window.windowMinutes === 300 && window.resetAt !== null && window.resetAt > now)
+      earliest = Math.min(earliest, window.resetAt);
+  }
+  return earliest;
 }
 
 export function rankByBalance<
@@ -166,19 +191,26 @@ export function rankByBalance<
   inFlight: (accountId: string) => number,
   now: number,
   week: WorkWeek = CALENDAR_WEEK,
+  strategy: RankedStrategy = "balanced",
 ): T[] {
   return candidates
     .map((candidate, index) => ({
       candidate,
       index,
+      reset: strategy === "five-hour-first" ? nextFiveHourReset(candidate.quota, now) : Infinity,
       score: balanceScore(
         candidate.quota,
         inFlight(candidate.account.id),
         now,
         week,
+        strategy,
       ),
     }))
-    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .sort((left, right) =>
+      left.reset === right.reset
+        ? right.score - left.score || left.index - right.index
+        : left.reset - right.reset,
+    )
     .map(({ candidate }) => candidate);
 }
 

@@ -14,6 +14,25 @@ afterEach(async () => {
 });
 
 describe("usage refresh", () => {
+  it("shows stored authentication errors in English without clearing them", async () => {
+    const host = createFakePluginHost({ pluginId: "account-pool" });
+    cleanups.push(async () => { await host.harness.lifecycle.dispose(); });
+    const db = host.bb.storage.database();
+    host.bb.storage.migrate(db, QUOTA_MIGRATIONS);
+    const quotas = new QuotaStore(db);
+    const id = "00000000-0000-4000-8000-000000000001";
+    const legacy = String.fromCodePoint(0x410);
+    const read = (error: string) => {
+      quotas.put({ ...quotas.get(id), error });
+      return quotas.get(id).error;
+    };
+    expect(read(`[API_KEY_EXPIRED] ${legacy}`)).toContain("[API_KEY_EXPIRED] The API key has expired.");
+    expect(read(`[API_KEY_REJECTED] ${legacy}`)).toContain("[API_KEY_REJECTED] The provider rejected");
+    expect(read(`[OAUTH_REAUTH_REQUIRED] HTTP 400. ${legacy} / Sign in again.`))
+      .toBe("[OAUTH_REAUTH_REQUIRED] HTTP 400. Sign in again.");
+    expect(read(`Upstream: ${legacy}`)).toBe(`Upstream: ${legacy}`);
+  });
+
   it("clears a stale account error once the usage endpoint answers", async () => {
     const dataDir = await mkdtemp(
       path.join(tmpdir(), "bb-account-pool-usage-"),
@@ -141,14 +160,14 @@ describe("usage refresh", () => {
       account, accounts, quotas, now: () => 1_800_000_002_000,
       freshSecret: async () => secret,
       fetch: async () => { requests++; return new Response(null, { status: 401 }); },
-    })).rejects.toThrow("повторный вход");
+    })).rejects.toThrow("Sign in to ChatGPT again");
     expect(requests).toBe(2);
     expect(quotas.get(account.id)).toEqual(goodQuota);
     await expect(adapter.refreshUsage({
       account, accounts, quotas, now: () => 1_800_000_003_000,
       freshSecret: async () => secret,
       fetch: async () => Response.json({ unexpected: true }),
-    })).rejects.toThrow("некорректные");
+    })).rejects.toThrow("invalid quota data");
     expect(quotas.get(account.id)).toEqual(goodQuota);
   });
 });

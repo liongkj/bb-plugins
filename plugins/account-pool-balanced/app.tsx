@@ -207,6 +207,13 @@ function configDrafts(config: AccountPoolConfig): Record<ConfigField, string> {
 function percent(value: number | null): string {
   return value === null ? "—" : `${Math.round(value * 100)}%`;
 }
+const ROUTING_DESCRIPTIONS: Record<AccountPoolConfig["routingStrategy"], string> = {
+  sequential: "Use the current account until it becomes unavailable, then switch in priority order.",
+  balanced: "Balance new conversations using weekly quota, time until reset and current load.",
+  "five-hour-first": "New conversations use the account whose 5-hour quota resets soonest. Load balancing breaks ties and applies when no reset time is known.",
+  "smart-hybrid": "Balance weekly quota and current load, giving extra weight to unused 5-hour quota as its reset approaches.",
+};
+
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function daysOffSummary(restDays: readonly number[]): string {
@@ -220,7 +227,7 @@ function daysOffSummary(restDays: readonly number[]): string {
 const POOL_TIME_ZONE = "Europe/Moscow";
 
 function moment(timestamp: number): string {
-  const parts = new Intl.DateTimeFormat("ru-RU", {
+  const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: POOL_TIME_ZONE,
     weekday: "short",
     day: "2-digit",
@@ -274,7 +281,7 @@ function windowLongLabel(
 }
 function resetLabel(timestamp: number | null): string {
   if (timestamp === null) return "";
-  const exact = `${new Intl.DateTimeFormat("ru-RU", {
+  const exact = `${new Intl.DateTimeFormat("en-GB", {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -293,7 +300,7 @@ const STATUS_CACHE_KEY = "account-pool:status";
 
 function savedResetDeadline(timestamp: number | null): string {
   if (timestamp === null) return "expiry unknown";
-  const date = new Intl.DateTimeFormat("ru-RU", {
+  const date = new Intl.DateTimeFormat("en-GB", {
     day: "numeric", month: "long", year: "numeric",
     hour: "2-digit", minute: "2-digit", second: "2-digit",
     hourCycle: "h23", timeZone: POOL_TIME_ZONE,
@@ -370,7 +377,7 @@ function statusPresentation(
     };
   if (account.status === "held")
     return {
-      label: `Paused${account.heldUntil === null ? "" : ` · retry at ${new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: POOL_TIME_ZONE }).format(account.heldUntil)}`}`,
+      label: `Paused${account.heldUntil === null ? "" : ` · retry at ${new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: POOL_TIME_ZONE }).format(account.heldUntil)}`}`,
       dot: "bg-warning",
     };
   if (account.status === "exhausted") {
@@ -1718,22 +1725,32 @@ function AccountPoolSettings() {
           Routing
         </div>
         <div className="divide-y divide-border border-t border-border">
-          <ConfigFieldRow
-            label="Load balancing"
-            description="New conversations use the account with the largest remaining weekly quota. When disabled, accounts are selected by priority."
-            error={null}
-          >
-            <Switch
-              checked={config?.routingStrategy === "balanced"}
-              disabled={config === null || pending !== null}
-              aria-label="Load balancing"
-              onCheckedChange={(enabled) =>
-                void saveRouting({
-                  routingStrategy: enabled ? "balanced" : "sequential",
-                })
-              }
-            />
-          </ConfigFieldRow>
+          <fieldset className="min-w-0 py-2.5">
+            <legend className="sr-only">Routing strategy</legend>
+            <div className="flex flex-wrap gap-x-5 gap-y-2">
+              {([
+                ["sequential", "Sequential"],
+                ["balanced", "Load balancing"],
+                ["five-hour-first", "Use 5-hour mode first"],
+                ["smart-hybrid", "Smart hybrid"],
+              ] as const).map(([value, label]) => (
+                <label key={value} className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="radio"
+                    name="pool-routing-strategy"
+                    value={value}
+                    checked={config?.routingStrategy === value}
+                    disabled={config === null || pending !== null}
+                    onChange={() => void saveRouting({ routingStrategy: value })}
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+            <p className="mt-1.5 text-xs text-muted-foreground">
+              {ROUTING_DESCRIPTIONS[config?.routingStrategy ?? DEFAULT_ACCOUNT_POOL_CONFIG.routingStrategy]}
+            </p>
+          </fieldset>
           <div className="py-2.5">
             <div className="text-sm text-foreground">Drain windows</div>
             <div className="mt-0.5 text-xs text-muted-foreground">
@@ -2688,7 +2705,7 @@ function AccountDialog({
         <dt className="text-muted-foreground">Priority</dt>
         <dd>{account.priority}</dd>
         <dt className="text-muted-foreground">Requests through pool</dt>
-        <dd>{account.successfulRequests.toLocaleString("ru-RU")} successful since tracking began</dd>
+        <dd>{account.successfulRequests.toLocaleString("en-GB")} successful since tracking began</dd>
         <dt className="text-muted-foreground">Last used</dt>
         <dd>
           {account.lastUsedAt === null
@@ -2872,14 +2889,14 @@ export function ThreadAccountIndicator({ threadId, isCompactViewport }: { thread
   const availability = account === null || account === undefined ? "" : !account.enabled ? "disabled" : account.eligible ? "available" : "currently unavailable";
   const label = error ? "Pool: status check failed" : status === null ? "Pool: checking…" : status.state === "bypassed" ? "Outside pool" : status.state === "unobserved" ? "Pool: no data yet" : `${(account ? accountFullName(account) : "Removed account")} · ${availability}`;
   const details = status?.state === "observed"
-    ? `Last confirmed request: ${label}. ${status.lastUsedAt === null ? "" : new Date(status.lastUsedAt).toLocaleString("ru-RU")}. The next request may select another account. Active account requests: ${account?.inFlight ?? 0}.`
+    ? `Last confirmed request: ${label}. ${status.lastUsedAt === null ? "" : new Date(status.lastUsedAt).toLocaleString("en-GB")}. The next request may select another account. Active account requests: ${account?.inFlight ?? 0}.`
     : "The account is selected per request. Only verified pool data is shown here.";
   return <>
     <button type="button" className="max-w-64 truncate text-xs text-muted-foreground" title={details} aria-label={`Thread subscription: ${label}`} onClick={() => setOpen(true)}>{isCompactViewport ? "Pool" : label}</button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogFrame title="Thread subscription" footer={<Button onClick={() => setOpen(false)}>Close</Button>}>
         <p>{label}</p><p className="text-sm text-muted-foreground">{details}</p>
-        {account ? <p className="text-sm">{account.role === "reserve" ? "Reserve" : "Primary"} · {account.provider} · quotas refreshed {account.observedAt === null ? "never" : new Date(account.observedAt).toLocaleString("ru-RU")}</p> : null}
+        {account ? <p className="text-sm">{account.role === "reserve" ? "Reserve" : "Primary"} · {account.provider} · quotas refreshed {account.observedAt === null ? "never" : new Date(account.observedAt).toLocaleString("en-GB")}</p> : null}
       </DialogFrame>
     </Dialog>
   </>;

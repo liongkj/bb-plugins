@@ -141,7 +141,66 @@ describe("balanceScore", () => {
   });
 });
 
+describe("smart hybrid", () => {
+  const score = (value: AccountQuota, load = 0) =>
+    balanceScore(value, load, NOW, WEEKDAYS, "smart-hybrid");
+
+  it("weights unused 5-hour quota by elapsed time for both provider formats", () => {
+    const early = quota({ fiveHourResetAt: NOW + HOUR, fiveHourUtilization: 0.25 });
+    const late = quota({ limitWindows: [window(300, 0.25, NOW + 4 * HOUR)] });
+    expect(score(early)).toBeCloseTo(1.6);
+    expect(score(late)).toBeCloseTo(1.15);
+    expect(score(early, 2)).toBeLessThan(score(late));
+    expect(score(early)).toBeGreaterThan(score({ ...early, fiveHourUtilization: 0.7 }));
+  });
+
+  it("lets weekly scarcity or an almost spent session outweigh a near reset", () => {
+    const scarce = quota({
+      fiveHourResetAt: NOW + 1, fiveHourUtilization: 0.1,
+      sevenDayResetAt: NOW + 7 * DAY, sevenDayUtilization: 0.9,
+    });
+    const hot = quota({ fiveHourResetAt: NOW + 1, fiveHourUtilization: 0.95 });
+    const available = quota({ limitWindows: [window(300, 0.25, NOW + 4 * HOUR)] });
+    const entries = [candidate("scarce", scarce), candidate("hot", hot), candidate("available", available)];
+    expect(ids(rankByBalance(entries, () => 0, NOW, WEEKDAYS, "smart-hybrid"))[0]).toBe("available");
+    expect(ids(rankByBalance(entries, () => 0, NOW, WEEKDAYS, "five-hour-first"))[0]).toBe("hot");
+  });
+
+  it("uses ordinary balancing for expired, incomplete or unrelated windows", () => {
+    for (const value of [
+      quota({ fiveHourResetAt: NOW + HOUR }),
+      quota({ fiveHourUtilization: 0.3 }),
+      quota({ fiveHourUtilization: 0.4, fiveHourResetAt: NOW }),
+      quota({ limitWindows: [window(60, 0.4, NOW + 1)] }),
+      weekly(0.3, 2 * DAY),
+    ]) expect(score(value, 1)).toBe(balanceScore(value, 1, NOW, WEEKDAYS));
+  });
+});
+
 describe("rankByBalance", () => {
+  it("prefers the earliest future 5-hour reset over a higher balance score", () => {
+    const entries = [
+      candidate("later", quota({ fiveHourResetAt: NOW + HOUR, fiveHourUtilization: 0.1 })),
+      candidate("sooner", quota({ limitWindows: [window(300, 0.9, NOW + 60_000)] })),
+    ];
+    expect(ids(rankByBalance(entries, () => 0, NOW))).toEqual(["later", "sooner"]);
+    expect(ids(rankByBalance(entries, () => 0, NOW, WEEKDAYS, "five-hour-first")))
+      .toEqual(["sooner", "later"]);
+  });
+
+  it("ignores past, unknown and non-5-hour resets and breaks ties by balance", () => {
+    const entries = [
+      candidate("past", quota({ fiveHourResetAt: NOW - 1 })),
+      candidate("other", quota({ limitWindows: [window(60, 0.1, NOW + 1), window(300, 0.1, NOW)] })),
+      candidate("busy", quota({ fiveHourResetAt: NOW + HOUR })),
+      candidate("idle", quota({ limitWindows: [window(300, 0.1, NOW + HOUR)] })),
+      candidate("unknown", weekly(0.1, DAY)),
+    ];
+    const load = (id: string) => id === "busy" ? 1 : 0;
+    expect(ids(rankByBalance(entries, load, NOW, WEEKDAYS, "five-hour-first")))
+      .toEqual(["idle", "busy", "unknown", "past", "other"]);
+  });
+
   it("orders by score and keeps priority order for ties", () => {
     const ranked = rankByBalance(
       [

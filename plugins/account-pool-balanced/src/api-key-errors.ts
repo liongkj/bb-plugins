@@ -1,13 +1,17 @@
 import { AccountAuthorizationRequiredError } from "./provider-adapter.js";
 
+export function apiKeyMessage(expired: boolean): string {
+  return expired
+    ? "[API_KEY_EXPIRED] The API key has expired. Create a new key in the provider dashboard and replace it in the pool. Signing in again will not renew the key."
+    : "[API_KEY_REJECTED] The provider rejected the API key. Check or replace it in the pool.";
+}
+
 export class ApiKeyRejectedError extends AccountAuthorizationRequiredError {
   constructor(readonly expired: boolean) {
     super(expired ? "API key expired." : "API key rejected.");
   }
   override get accountMessage(): string {
-    return this.expired
-      ? "[API_KEY_EXPIRED] Срок ключа истёк. Создайте новый ключ в кабинете провайдера и замените его в пуле. Повторный вход не продлевает ключ."
-      : "[API_KEY_REJECTED] Провайдер отклонил ключ. Проверьте или замените его в пуле.";
+    return apiKeyMessage(this.expired);
   }
 }
 

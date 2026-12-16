@@ -71,7 +71,7 @@ export function AccountProjectsForm({ account, loadProjects, save, onUnsavedChan
         <option value="">Select a project</option>{catalog.filter(project => !draft.rules.some(rule => rule.projectId === project.id)).map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
       </select></label>
     </fieldset>
-    {showRoles && <p className="pool-settings-help">Order: project primary → project reserve → shared primary → shared reserve. «Until exhausted» temporarily allows usage everywhere.</p>}
+    {showRoles && <p className="pool-settings-help">Order: project primary → project reserve → shared primary → shared reserve. “Use until exhausted” still respects project access.</p>}
     {catalogError && <p role="alert" className="text-sm">Could not load projects. Saved assignments remain active.</p>}
     <p role="status" className="pool-settings-status">{pending ? "Saving…" : saved ? "Saved" : ""}</p>
     {error && <div role="alert" className="pool-settings-error">{error} {conflict

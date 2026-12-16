@@ -359,7 +359,7 @@ describe("Account Pool settings", () => {
   });
   it.each(['start','complete'])('shows a Claude reauthorization %s error and offers retry',async stage=>{
     const selected=account();
-    const failure='Вы вошли в другой account';
+    const failure='Signed in to a different account.';
     const slot=render([selected],{
       'login.reauthorize':()=>{if(stage==='start')throw new Error(failure);return {sessionId:'fixture-session',authorizeUrl:'https://login.example/authorize',expiresAt:Date.now()+600000};},
       'login.complete':()=>{throw new Error(failure);},
@@ -518,7 +518,7 @@ describe("Account Pool settings", () => {
     expect(slot.queryByText("FABLE")).toBeNull();
     expect(
       slot.getByText(
-        `Exhausted · automatic reset ${new Intl.DateTimeFormat("ru-RU", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
+        `Exhausted · automatic reset ${new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Moscow" }).format(blockingResetAt)} MSK`,
       ),
     ).toBeTruthy();
     fireEvent.click(
@@ -842,15 +842,37 @@ describe("Account Pool settings", () => {
     );
   });
 
+  it.each([
+    ["five-hour-first", "Use 5-hour mode first", /5-hour quota resets soonest/],
+    ["smart-hybrid", "Smart hybrid", /extra weight to unused 5-hour quota/],
+  ] as const)("saves %s and can return to sequential routing", async (routingStrategy, label, description) => {
+    const slot = render([account()], {
+      "config.get": () => config({ routingStrategy: "balanced" }),
+      "config.set": vi.fn()
+        .mockReturnValueOnce(config({ routingStrategy }))
+        .mockReturnValueOnce(config({ routingStrategy: "sequential" })),
+    });
+    await slot.findByRole("radio", { name: "Load balancing", checked: true });
+    fireEvent.click(slot.getByRole("radio", { name: label }));
+    await slot.findByRole("radio", { name: label, checked: true });
+    expect(slot.getByText(description)).toBeTruthy();
+    fireEvent.click(slot.getByRole("radio", { name: "Sequential" }));
+    await slot.findByRole("radio", { name: "Sequential", checked: true });
+    expect(slot.rpcCalls.filter(call => call.method === "config.set")).toEqual([
+      { method: "config.set", input: { routingStrategy } },
+      { method: "config.set", input: { routingStrategy: "sequential" } },
+    ]);
+  });
+
   it("switches balanced routing and saves drain hours and rest days", async () => {
     const slot = render([account()], {
       "config.set": () => config({ routingStrategy: "balanced" }),
     });
-    const balanced = await slot.findByRole("switch", {
+    const balanced = await slot.findByRole("radio", {
       name: "Load balancing",
     });
     await waitFor(() =>
-      expect((balanced as HTMLButtonElement).disabled).toBe(false),
+      expect((balanced as HTMLInputElement).disabled).toBe(false),
     );
     fireEvent.click(balanced);
     await waitFor(() =>
@@ -1027,23 +1049,23 @@ describe("Account Pool settings", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Open codex@example.com" }));
     expect(slot.getByText("Saved usage limit resets")).toBeTruthy();
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
-    expect(slot.getByText(/valid until 5 октября 2030.*23:17:35 MSK/)).toBeTruthy();
-    expect(slot.getByText(/valid until 23 октября 2030.*01:12:41 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 5 October 2030.*23:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText(/valid until 23 October 2030.*01:12:41 MSK/)).toBeTruthy();
   });
 
   it("shows Claude saved reset quantity, scope, deadline and usage restriction", async () => {
     const slot = render([account({
       resetCredits: {
         availableCount: 2, observedAt: Date.now(),
-        credits: [{ title: "Сброс лимитов Claude", remaining: 2,
+        credits: [{ title: "Claude limit reset", remaining: 2,
           expiresAt: Date.parse("2030-04-22T09:17:35Z"),
           limitTypes: ["five_hour", "seven_day"], usableNow: false, requiresLimit: true }],
       },
     })]);
     fireEvent.click(await slot.findByRole("button", { name: "Open person@example.com" }));
     expect(slot.getByText(/Available: 2/)).toBeTruthy();
-    expect(slot.getByText("Сброс лимитов Claude · resets: 2")).toBeTruthy();
-    expect(slot.getByText(/22 апреля 2030.*12:17:35 MSK/)).toBeTruthy();
+    expect(slot.getByText("Claude limit reset · resets: 2")).toBeTruthy();
+    expect(slot.getByText(/22 April 2030.*12:17:35 MSK/)).toBeTruthy();
     expect(slot.getByText("Resets: 5 hours, weekly limit")).toBeTruthy();
     expect(slot.getByText("Available when the limit is reached")).toBeTruthy();
   });

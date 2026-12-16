@@ -18,11 +18,11 @@ it('unwraps JSON without exposing provider trace/credit metadata or cookies',asy
  expect([...response.headers.keys()]).toEqual(['content-type']);
 });
 it('handles fragmented UTF-8 and CRLF events, preserving only inner responses',async()=>{
- const bytes=encode.encode(': heartbeat\r\n\r\ndata: {"response":{"text":"тест"},"traceId":"synthetic"}\r\n\r\ndata: {"response":{"done":true}}\n\n');
+ const bytes=encode.encode(': heartbeat\r\n\r\ndata: {"response":{"text":"test ✓"},"traceId":"synthetic"}\r\n\r\ndata: {"response":{"done":true}}\n\n');
  let offset=0;
  const body=new ReadableStream<Uint8Array>({pull(controller){if(offset===bytes.length){controller.close();return;}controller.enqueue(bytes.slice(offset,++offset));}});
  const response=agyResponse({kind:'stream',model:'x'},new Response(body,{headers:{'content-type':'text/event-stream'}}));
- expect(await response.text()).toBe('data: {"text":"тест"}\n\ndata: {"done":true}\n\n');
+ expect(await response.text()).toBe('data: {"text":"test ✓"}\n\ndata: {"done":true}\n\n');
 });
 it('rejects malformed/truncated/oversized events and propagates cancellation',async()=>{
  for(const text of ['data: {"response":{}}','data: {"traceId":"synthetic"}\n\n','data: '+ 'x'.repeat(1024*1024)+'\n\n']){

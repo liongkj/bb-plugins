@@ -13,8 +13,6 @@ MAPPING = json.loads((Path(__file__).parent / "account-pool-balanced-en.json").r
 if not ROOT.exists():
     raise SystemExit(f"Missing vendored source: {ROOT}")
 
-changed_total = 0
-remaining = {}
 ui_paths = sorted(ROOT.glob("*.tsx")) + [ROOT / "src" / "account-policy.ts"]
 for path in ui_paths:
     if path.name.endswith(".test.tsx"):
@@ -28,15 +26,5 @@ for path in ui_paths:
         changed += count
     if changed:
         path.write_text(source)
-    remaining[str(path.relative_to(ROOT))] = sum(bool(re.search(r"[А-Яа-яЁё]", line)) for line in source.splitlines())
-    changed_total += changed
-    print(f"{path.name}: {changed} replacements, {remaining[str(path.relative_to(ROOT))]} lines still containing Cyrillic")
-
-locale = ROOT / "locales"
-locale.mkdir(exist_ok=True)
-(locale / "ru-original.json").write_text(
-    json.dumps({en: ru for ru, en in MAPPING.items()}, ensure_ascii=False, indent=2) + "\n"
-)
-(locale / "translation-coverage.json").write_text(
-    json.dumps({"translated_occurrences": changed_total, "remaining_cyrillic_lines": remaining}, indent=2) + "\n"
-)
+    remaining = sum(bool(re.search(r"[А-Яа-яЁё]", line)) for line in source.splitlines())
+    print(f"{path.name}: {changed} replacements, {remaining} lines still containing Cyrillic")
