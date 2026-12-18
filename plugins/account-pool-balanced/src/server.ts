@@ -216,6 +216,7 @@ export function createAccountPoolPlugin(
     const hub = createHub({
       maintenance,
       accountRoute:(accountId,sessionKey)=>egress.acquire(accountId,sessionKey),
+      quotaRoutes:egress,
       pinnedRouteAccount:sessionKey=>egress.pinnedAccount(sessionKey),
       nativeAgyManaged:()=>nativeSessions.managed(),
       agyModels:registerAgyModels,

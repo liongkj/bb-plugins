@@ -70,6 +70,23 @@ export class AccountEgress {
   snapshot(){return structuredClone(this.state);}
   /** Only assigned pins constrain account selection; ordinary affinity may fail over. */
   pinnedAccount(sessionKey:string):string|null{return this.state.pins[sessionKey]?.accountId??null;}
+  // Quota failover must never change the session's network identity.
+  sharesPinnedRoute(key:string, accountId:string):boolean {
+    const pin=this.state.pins[key], ref=this.state.bindings[accountId];
+    return !!pin && !!ref && pin.ref.id===ref.id && pin.ref.version===ref.version;
+  }
+  async switchQuotaPin(key:string, expected:string, accountId:string) {
+    await this.update(async()=>{
+      const pin=this.state.pins[key];
+      if(!pin || !this.sharesPinnedRoute(key,accountId)) throw new EgressUnavailable();
+      if(pin.accountId===accountId) return;
+      if(pin.accountId!==expected) throw new EgressUnavailable();
+      const next={...this.state,pins:{...this.state.pins,[key]:{...pin,accountId}}};
+      await this.kv.set('account-egress-v1',next);
+      this.state=next;
+      this.sessions.delete(key);
+    });
+  }
   validateNativeProfile(ref:{id:string;version:number},hostId:string):void{
     const profile=this.state.profiles.find(p=>p.id===ref.id&&p.version===ref.version);
     if(!profile||profile.transport!=='ssh-connect'||!profile.hostIds.includes(hostId))throw new EgressUnavailable();

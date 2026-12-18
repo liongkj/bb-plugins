@@ -60,16 +60,18 @@ A profile contains id, version, label, node, hostIds, `transport=ssh-connect`,
 The expected exit is a configuration value. Pooler does not automatically test
 node availability, the actual public address or the model response.
 
-Requests in progress and pinned conversations keep their account and profile
-version. Pins survive server restarts. An assigned profile failure cannot trigger
+Pinned conversations retain their proxy profile and version. Pins survive server restarts. An assigned profile failure cannot trigger
 account switching. Pooler checks a stored assignment before ordinary selection,
 even after the 30-minute affinity timeout or a restart. The original account
 must still pass model family, project, purpose, opt-in, schedule, quota and
 reserve checks. If unavailable or ineligible, the request fails before sending.
 Guard, queuing, cooldown and pacing checks still apply before dispatch.
-A profile update or unbind leaves stored pins intact. Assigned transport errors,
-HTTP failures and interrupted streams never trigger replay or a change of
-account or route.
+A profile update or unbind leaves stored pins intact. Claude has one exception for confirmed quota exhaustion. A full quota window
+or an explicit quota rejection (HTTP 429 with quota evidence) allows the pool to
+move the pin to an eligible Claude account bound to the same profile and version.
+The new pin survives restarts. A temporary rate limit, authentication error,
+transport failure or interrupted stream cannot trigger this switch. The pool
+never falls back to a direct connection for an assigned thread.
 
 The registry holds up to 4,096 decisions and 240 KiB of JSON, leaving room
 under the SDK KV limit of 256 KiB. At capacity, new assigned CONNECT conversations
