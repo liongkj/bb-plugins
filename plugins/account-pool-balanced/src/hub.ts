@@ -122,6 +122,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 interface HubOptions {
   maintenance?: PoolMaintenance;
   accountRoute?: (accountId:string,sessionKey?:string|null)=>Promise<AccountRoute>;
+  quotaRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchQuotaPin">;
   pinnedRouteAccount?: (sessionKey:string)=>string|null;
   nativeAgyManaged?:()=>boolean;
   journal?: RequestJournal;
@@ -660,14 +661,30 @@ export class AccountPoolHub {
         : JSON.stringify([adapter.provider, affinityHost, parsed.parentAffinityId]);
     const routeSessionKey=threadId===null?affinityKey:JSON.stringify([hostId,projectId,threadId,adapter.provider]);
     try {
-      const pinnedRouteAccountId=routeSessionKey===null?null:this.options.pinnedRouteAccount?.(routeSessionKey)??null;
+      let pinnedRouteAccountId=routeSessionKey===null?null:this.options.pinnedRouteAccount?.(routeSessionKey)??null;
       if(pinnedRouteAccountId!==null && !candidateIds.has(pinnedRouteAccountId))throw new EgressUnavailable();
       while (attempted.size < candidateIds.size) {
         signal.throwIfAborted();
         this.options.maintenance?.assertAllowed();
+        const routes = this.options.quotaRoutes;
+        const pinned = accounts.find(a => a.id === pinnedRouteAccountId);
+        let candidates = candidateIds;
+        if (adapter.provider === "claude" && pinned && routeSessionKey && routes) {
+          const now = this.options.now();
+          const quota = this.options.quotas.get(pinned.id);
+          // Ignore only quota in the source policy check. The destination
+          // still goes through normal selection, admission and authentication.
+          if (isQuotaExhausted(quota, family, 1, now) &&
+              this.eligibleEntries("claude", projectId, [pinned], family, now, purpose, true).eligible.length) {
+            const backups = new Set(accounts.filter(a => a.id !== pinned.id &&
+              routes.sharesPinnedRoute(routeSessionKey, a.id)).map(a => a.id));
+            if (backups.size) candidates = backups;
+          }
+        }
+        const switching = candidates !== candidateIds;
         const selected = await this.select(
           adapter.provider,
-          candidateIds,
+          candidates,
           attempted,
           family,
           affinityKey,
@@ -678,10 +695,14 @@ export class AccountPoolHub {
           signal,
           purpose,
           freeTier,
-          pinnedRouteAccountId,
+          switching ? null : pinnedRouteAccountId,
         );
         if (selected === null) break;
+        if (switching && pinned && routes && routeSessionKey) {
+          await routes.switchQuotaPin(routeSessionKey, pinned.id, selected.account.id);
+        }
         const route=await this.acquireRoute(selected.account,routeSessionKey);
+        if (route.assigned && routeSessionKey) pinnedRouteAccountId = selected.account.id;
         lastAccount=selected.account.id;
         let pacing: PacingFlight | null = null;
         previousAccountId = selected.account.id;
@@ -790,6 +811,13 @@ export class AccountPoolHub {
           if (pacing !== null && !response.ok) {
             this.releasePacing(selected.account.id, pacing);
             pacing = null;
+          }
+          if (route.assigned && adapter.provider === "claude" && response.status === 429 &&
+              adapter.isQuotaRejection(response.headers) && isQuotaExhausted(observed, family, 1, quotaObservedAt) &&
+              routeSessionKey && accounts.some(a => !attempted.has(a.id) &&
+                this.options.quotaRoutes?.sharesPinnedRoute(routeSessionKey, a.id))) {
+            await this.discardUpstream(upstream, false);
+            break;
           }
           if(route.assigned && !response.ok){
             if(response.status===429 && !adapter.isQuotaRejection(response.headers)){
@@ -1927,6 +1955,7 @@ export class AccountPoolHub {
 export function createHub(options: {
   maintenance?: PoolMaintenance;
   accountRoute?: (accountId:string,sessionKey?:string|null)=>Promise<AccountRoute>;
+  quotaRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchQuotaPin">;
   pinnedRouteAccount?: (sessionKey:string)=>string|null;
   nativeAgyManaged?:()=>boolean;
   route: string;
@@ -2054,7 +2083,7 @@ export function createHub(options: {
     vpnPayload: options.vpnPayload,
     guardCheck: options.guardCheck,
     adapters,
-    fetch: options.fetch ?? fetch,fetchIpv4:options.fetchIpv4,accountRoute:options.accountRoute,pinnedRouteAccount:options.pinnedRouteAccount,
+    fetch: options.fetch ?? fetch,fetchIpv4:options.fetchIpv4,accountRoute:options.accountRoute,pinnedRouteAccount:options.pinnedRouteAccount,quotaRoutes:options.quotaRoutes,
     now: options.now ?? Date.now,
     drainTimeoutMs: options.drainTimeoutMs ?? 3_000,
     onAccountsChanged: options.onAccountsChanged ?? (() => {}),

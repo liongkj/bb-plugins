@@ -57,7 +57,9 @@ async function fixture(provider: PoolProvider = 'claude', threadBound = true) {
     const key = headers.get('x-api-key') ?? headers.get('authorization')?.replace(/^Bearer /, '') ?? null;
     sends.push({ key, assigned,
       model: JSON.parse(Buffer.from(init?.body as ArrayBuffer).toString()).model });
-    return Response.json({ id: 'fixture-response' }, { status: typeof status === 'number' ? status : status(key) });
+    const code = typeof status === 'number' ? status : status(key);
+    return Response.json({ id: 'fixture-response' }, { status: code, headers: code===429 && typeof status==='function'
+      ? {'anthropic-ratelimit-unified-5h-status':'rejected','anthropic-ratelimit-unified-5h-reset':'2000000000'} : {} });
   };
   vi.stubGlobal('fetch', transport(true));
   const hubs: Array<{ controller: AbortController; done: Promise<void> }> = [];
@@ -69,6 +71,7 @@ async function fixture(provider: PoolProvider = 'claude', threadBound = true) {
           ...(threadBound ? { threadId: token!.replace(/^auto:/, '') } : {}),
           ...(token!.startsWith('auto:') ? { purpose: 'autopilot' as const } : {}) }) },
       accountRoute: async (id, key) => { const route = await egress.acquire(id, key); if (key) versions.push(route.profile?.version ?? null); return route; },
+      quotaRoutes:egress,
       pinnedRouteAccount: key => egress.pinnedAccount(key),
       guardCheck: async () => { await guardAction(); if (!guardAllowed) throw Error('fixture guard refusal'); return 'direct'; },
       fetch: transport(false), fetchIpv4: transport(false), now: () => now });
@@ -202,3 +205,39 @@ for (const mode of ['ttl', 'restart'] as const) {
     expect(f.egress().snapshot().pins[f.sessionKey]).toEqual({ accountId: f.a.id, ref: { id: profile.id, version: 1 } });
   });
 }
+
+for (const live of [false,true]) {
+  it('switches a Claude pin on '+(live?'explicit quota rejection':'cached exhaustion')+' and survives restart', async()=>{
+    const f=await fixture(); await f.seedAssigned();
+    await f.egress().bind(f.b.id,{id:profile.id,version:1});
+    if(live) f.status(key=>key==='fixture-a'?429:200);
+    else f.quotas.put({...f.quotas.get(f.a.id),fiveHourUtilization:1,fiveHourResetAt:2000000000000});
+    expect((await f.request()).status).toBe(200);
+    await f.restart(); f.advance();
+    expect((await f.request()).status).toBe(200);
+    expect(f.sends.map(s=>s.key)).toEqual([...(live?['fixture-a']:[]),'fixture-b','fixture-b']);
+    expect(f.sends.every(s=>s.assigned)).toBe(true);
+    expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.b.id);
+  });
+}
+
+it('keeps an assigned Claude thread on its proxy version and refuses a different exit', async()=>{
+  const f=await fixture(); await f.seedAssigned();
+  await f.egress().bind(f.b.id,{id:profile.id,version:2});
+  f.quotas.put({...f.quotas.get(f.a.id),fiveHourUtilization:1,fiveHourResetAt:2000000000000});
+  expect((await f.request()).status).toBe(503);
+  expect(f.sends).toEqual([]);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});
+
+it('does not repin on a transient 429 or on a credential failure', async()=>{
+  const f=await fixture(); await f.seedAssigned();
+  await f.egress().bind(f.b.id,{id:profile.id,version:1});
+  f.status(429);
+  expect((await f.request()).status).toBe(429);
+  f.advance();
+  f.quotas.put({...f.quotas.get(f.a.id),error:'Authentication failed',fiveHourUtilization:1,fiveHourResetAt:2000000000000});
+  expect((await f.request()).status).toBe(503);
+  expect(f.sends.map(s=>s.key)).toEqual(['fixture-a']);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});
