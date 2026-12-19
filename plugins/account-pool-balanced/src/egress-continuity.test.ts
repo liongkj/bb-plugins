@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { ProxySecrets } from './proxy-secrets.js';
 import { AccountEgress } from './account-egress.js';
 import { createHub } from './hub.js';
 import { accountPoolConfigSchema, type PoolProvider } from './contracts.js';
@@ -41,7 +42,8 @@ async function fixture(provider: PoolProvider = 'claude', threadBound = true) {
   const sessionKey = threadBound ? JSON.stringify(['host-one', 'project-one', 'original', provider]) : affinityKey;
   const egressInstances: AccountEgress[] = [];
   const newEgress = async () => {
-    const e = new AccountEgress(host.bb.storage.kv, async () => 'host-one', async () => provider === 'claude' || provider === 'codex');
+    const e = new AccountEgress(host.bb.storage.kv, async () => 'host-one', async () => provider === 'claude' || provider === 'codex',
+      new ProxySecrets(path.join(dir, 'proxies')));
     egressInstances.push(e); await e.initialize(); return e;
   };
   let egress = await newEgress();
@@ -59,7 +61,9 @@ async function fixture(provider: PoolProvider = 'claude', threadBound = true) {
       model: JSON.parse(Buffer.from(init?.body as ArrayBuffer).toString()).model });
     const code = typeof status === 'number' ? status : status(key);
     return Response.json({ id: 'fixture-response' }, { status: code, headers: code===429 && typeof status==='function'
-      ? {'anthropic-ratelimit-unified-5h-status':'rejected','anthropic-ratelimit-unified-5h-reset':'2000000000'} : {} });
+      ? provider === 'codex'
+        ? {'x-codex-primary-used-percent':'100','x-codex-primary-window-minutes':'300','x-codex-primary-reset-at':'2000000000'}
+        : {'anthropic-ratelimit-unified-5h-status':'rejected','anthropic-ratelimit-unified-5h-reset':'2000000000'} : {} });
   };
   vi.stubGlobal('fetch', transport(true));
   const hubs: Array<{ controller: AbortController; done: Promise<void> }> = [];
@@ -71,7 +75,7 @@ async function fixture(provider: PoolProvider = 'claude', threadBound = true) {
           ...(threadBound ? { threadId: token!.replace(/^auto:/, '') } : {}),
           ...(token!.startsWith('auto:') ? { purpose: 'autopilot' as const } : {}) }) },
       accountRoute: async (id, key) => { const route = await egress.acquire(id, key); if (key) versions.push(route.profile?.version ?? null); return route; },
-      quotaRoutes:egress,
+      pinRoutes:egress,
       pinnedRouteAccount: key => egress.pinnedAccount(key),
       guardCheck: async () => { await guardAction(); if (!guardAllowed) throw Error('fixture guard refusal'); return 'direct'; },
       fetch: transport(false), fetchIpv4: transport(false), now: () => now });
@@ -240,4 +244,73 @@ it('does not repin on a transient 429 or on a credential failure', async()=>{
   expect((await f.request()).status).toBe(503);
   expect(f.sends.map(s=>s.key)).toEqual(['fixture-a']);
   expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});
+
+for (const provider of ['claude', 'codex'] as const) {
+  it(`moves a disabled ${provider} pin only on the same proxy and keeps the new pin after recovery`, async () => {
+    const f = await fixture(provider);
+    f.settings.routingStrategy = 'smart-hybrid';
+    await f.seedAssigned();
+    await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+    expect((await f.request()).status).toBe(200);
+    await f.accounts.setEnabled(f.a.id, false);
+    expect((await f.request()).status).toBe(200);
+    expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.b.id);
+    await f.accounts.setEnabled(f.a.id, true);
+    await f.restart();
+    f.advance();
+    expect((await f.request()).status).toBe(200);
+    expect(f.sends.map(s => s.key)).toEqual(['fixture-a', 'fixture-b', 'fixture-b']);
+    expect(f.versions).toEqual([1, 1, 1]);
+    expect(f.sends.every(s => s.assigned)).toBe(true);
+  });
+
+  it(`refuses a different proxy version for a disabled ${provider} pin`, async () => {
+    const f = await fixture(provider);
+    await f.seedAssigned();
+    await f.egress().bind(f.b.id, { id: profile.id, version: 2 });
+    await f.accounts.setEnabled(f.a.id, false);
+    expect((await f.request()).status).toBe(503);
+    expect(f.sends).toEqual([]);
+    expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+  });
+}
+
+it('moves a Codex pin on an explicit quota rejection with the same proxy', async () => {
+  const f = await fixture('codex');
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  f.status(key => key === 'fixture-a' ? 429 : 200);
+  expect((await f.request()).status).toBe(200);
+  expect(f.sends.map(s => s.key)).toEqual(['fixture-a', 'fixture-b']);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.b.id);
+});
+
+it.each(['source', 'destination'])('respects %s project access when a pin is disabled', async side => {
+  const f = await fixture();
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  await f.accounts.setEnabled(f.a.id, false);
+  await f.accounts.setProjects(side === 'source' ? f.a.id : f.b.id,
+    { onlySelected: true, rules: [{ projectId: 'other-project', role: 'inherit' }] });
+  expect((await f.request()).status).toBe(503);
+  expect(f.sends).toEqual([]);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});
+
+it('recovers a persisted HTTP proxy pin after restart without using a matching URL from another profile', async () => {
+  const f = await fixture();
+  const url = 'http://proxy.example:8080';
+  await f.egress().configureProxy({ accountId: f.a.id, url });
+  await f.egress().configureProxy({ accountId: f.b.id, url });
+  const ref = f.egress().snapshot().bindings[f.a.id]!;
+  await f.egress().acquire(f.a.id, f.sessionKey);
+  await f.accounts.setEnabled(f.a.id, false);
+  await f.restart();
+  expect((await f.request()).status).toBe(503);
+  expect(f.sends).toEqual([]);
+  await f.egress().bind(f.b.id, ref);
+  expect((await f.request()).status).toBe(200);
+  expect(f.sends).toEqual([{ key: 'fixture-b', assigned: true, model: 'claude-sonnet-fixture' }]);
+  expect(f.egress().snapshot().pins[f.sessionKey]).toEqual({ accountId: f.b.id, ref });
 });

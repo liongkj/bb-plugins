@@ -88,7 +88,10 @@ Choose a strategy in **Routing** or run
   only. Enable this mode with `bb pool config set routingStrategy smart-hybrid`.
 
 Strategies govern new conversations and failover. Existing conversations
-stay pinned while eligible.
+stay pinned while eligible. For assigned Claude and Codex proxy routes,
+a disabled account or confirmed quota exhaustion can move the pin only to an
+eligible account on the same profile ID and version. Check `bb pool egress status --json`
+for the thread pin and account bindings if you see `POOL_EGRESS_UNAVAILABLE`.
 
 Sequential routing starts with the lowest priority number for each provider.
 Ties follow the order in which accounts were added. New conversations use the current

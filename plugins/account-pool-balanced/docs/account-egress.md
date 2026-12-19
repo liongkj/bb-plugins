@@ -60,18 +60,23 @@ A profile contains id, version, label, node, hostIds, `transport=ssh-connect`,
 The expected exit is a configuration value. Pooler does not automatically test
 node availability, the actual public address or the model response.
 
-Pinned conversations retain their proxy profile and version. Pins survive server restarts. An assigned profile failure cannot trigger
-account switching. Pooler checks a stored assignment before ordinary selection,
-even after the 30-minute affinity timeout or a restart. The original account
-must still pass model family, project, purpose, opt-in, schedule, quota and
-reserve checks. If unavailable or ineligible, the request fails before sending.
-Guard, queuing, cooldown and pacing checks still apply before dispatch.
-A profile update or unbind leaves stored pins intact. Claude has one exception for confirmed quota exhaustion. A full quota window
-or an explicit quota rejection (HTTP 429 with quota evidence) allows the pool to
-move the pin to an eligible Claude account bound to the same profile and version.
-The new pin survives restarts. A temporary rate limit, authentication error,
-transport failure or interrupted stream cannot trigger this switch. The pool
-never falls back to a direct connection for an assigned thread.
+Pinned conversations keep their proxy profile and version across restarts,
+profile edits, unbinding and the 30-minute session affinity timeout. A healthy
+pin takes priority over routing scores.
+
+If a pinned Claude or Codex account is disabled or has exhausted a provider
+quota, the next request can move the pin to an eligible account with the
+same provider, proxy profile ID and version. Matching URLs alone are insufficient.
+The pool still checks project access, client purpose, schedule, caps and
+authentication. Normal quota rules apply to the replacement. Guard, queuing,
+cooldown and pacing checks apply before dispatch. The new pin survives restarts
+and stays in place when the old account recovers.
+
+Only an explicit quota rejection (HTTP 429 with confirmed quota exhaustion)
+permits another attempt after dispatch. A temporary rate limit, authentication
+error, proxy failure or interrupted stream cannot trigger this switch. If no
+eligible account shares the pinned route, the pool keeps the pin and refuses
+to send via another proxy or a direct connection.
 
 The registry holds up to 4,096 decisions and 240 KiB of JSON, leaving room
 under the SDK KV limit of 256 KiB. At capacity, new assigned CONNECT conversations
