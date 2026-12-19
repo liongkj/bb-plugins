@@ -70,12 +70,12 @@ export class AccountEgress {
   snapshot(){return structuredClone(this.state);}
   /** Only assigned pins constrain account selection; ordinary affinity may fail over. */
   pinnedAccount(sessionKey:string):string|null{return this.state.pins[sessionKey]?.accountId??null;}
-  // Quota failover must never change the session's network identity.
+  // Account failover must never change the session's network identity.
   sharesPinnedRoute(key:string, accountId:string):boolean {
     const pin=this.state.pins[key], ref=this.state.bindings[accountId];
     return !!pin && !!ref && pin.ref.id===ref.id && pin.ref.version===ref.version;
   }
-  async switchQuotaPin(key:string, expected:string, accountId:string) {
+  async switchPinnedAccount(key:string, expected:string, accountId:string) {
     await this.update(async()=>{
       const pin=this.state.pins[key];
       if(!pin || !this.sharesPinnedRoute(key,accountId)) throw new EgressUnavailable();

@@ -122,7 +122,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 interface HubOptions {
   maintenance?: PoolMaintenance;
   accountRoute?: (accountId:string,sessionKey?:string|null)=>Promise<AccountRoute>;
-  quotaRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchQuotaPin">;
+  pinRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchPinnedAccount">;
   pinnedRouteAccount?: (sessionKey:string)=>string|null;
   nativeAgyManaged?:()=>boolean;
   journal?: RequestJournal;
@@ -666,25 +666,9 @@ export class AccountPoolHub {
       while (attempted.size < candidateIds.size) {
         signal.throwIfAborted();
         this.options.maintenance?.assertAllowed();
-        const routes = this.options.quotaRoutes;
-        const pinned = accounts.find(a => a.id === pinnedRouteAccountId);
-        let candidates = candidateIds;
-        if (adapter.provider === "claude" && pinned && routeSessionKey && routes) {
-          const now = this.options.now();
-          const quota = this.options.quotas.get(pinned.id);
-          // Ignore only quota in the source policy check. The destination
-          // still goes through normal selection, admission and authentication.
-          if (isQuotaExhausted(quota, family, 1, now) &&
-              this.eligibleEntries("claude", projectId, [pinned], family, now, purpose, true).eligible.length) {
-            const backups = new Set(accounts.filter(a => a.id !== pinned.id &&
-              routes.sharesPinnedRoute(routeSessionKey, a.id)).map(a => a.id));
-            if (backups.size) candidates = backups;
-          }
-        }
-        const switching = candidates !== candidateIds;
         const selected = await this.select(
           adapter.provider,
-          candidates,
+          candidateIds,
           attempted,
           family,
           affinityKey,
@@ -695,11 +679,13 @@ export class AccountPoolHub {
           signal,
           purpose,
           freeTier,
-          switching ? null : pinnedRouteAccountId,
+          pinnedRouteAccountId,
+          routeSessionKey,
         );
         if (selected === null) break;
-        if (switching && pinned && routes && routeSessionKey) {
-          await routes.switchQuotaPin(routeSessionKey, pinned.id, selected.account.id);
+        if (pinnedRouteAccountId !== null && selected.account.id !== pinnedRouteAccountId) {
+          if (!routeSessionKey || !this.options.pinRoutes) throw new EgressUnavailable();
+          await this.options.pinRoutes.switchPinnedAccount(routeSessionKey, pinnedRouteAccountId, selected.account.id);
         }
         const route=await this.acquireRoute(selected.account,routeSessionKey);
         if (route.assigned && routeSessionKey) pinnedRouteAccountId = selected.account.id;
@@ -812,10 +798,10 @@ export class AccountPoolHub {
             this.releasePacing(selected.account.id, pacing);
             pacing = null;
           }
-          if (route.assigned && adapter.provider === "claude" && response.status === 429 &&
+          if (route.assigned && (adapter.provider === "claude" || adapter.provider === "codex") && response.status === 429 &&
               adapter.isQuotaRejection(response.headers) && isQuotaExhausted(observed, family, 1, quotaObservedAt) &&
               routeSessionKey && accounts.some(a => !attempted.has(a.id) &&
-                this.options.quotaRoutes?.sharesPinnedRoute(routeSessionKey, a.id))) {
+                this.options.pinRoutes?.sharesPinnedRoute(routeSessionKey, a.id))) {
             await this.discardUpstream(upstream, false);
             break;
           }
@@ -1197,6 +1183,7 @@ export class AccountPoolHub {
     purpose?: "autopilot",
     freeTier?: boolean,
     pinnedRouteAccountId: string | null = null,
+    routeSessionKey: string | null = null,
   ): Promise<SelectedAccount | null> {
     const accounts = (await this.routingAccounts()).sort(
       (left, right) => left.priority - right.priority,
@@ -1211,14 +1198,31 @@ export class AccountPoolHub {
       offsetMinutes: -new Date(now).getTimezoneOffset(),
     };
     const { available, eligible } = this.eligibleEntries(provider, projectId, accounts, family, now, purpose, freeTier);
-    const unattempted = eligible.filter(
+    let unattempted = eligible.filter(
       ({ account }) =>
         candidateIds.has(account.id) && !attempted.has(account.id),
     );
-    // The persisted route pin outlives ordinary affinity. Reuse the same policy
-    // predicate, never an arbitrary account lookup or a different candidate.
+    // An eligible route pin takes precedence even after ordinary affinity expires.
     const pinned=pinnedRouteAccountId===null?undefined:unattempted.find(({account})=>account.id===pinnedRouteAccountId);
-    if(pinnedRouteAccountId!==null && pinned===undefined)throw new EgressUnavailable();
+    if (pinnedRouteAccountId !== null && !pinned) {
+      const source = accounts.find(a => a.id === pinnedRouteAccountId && a.provider === provider);
+      const routes = this.options.pinRoutes;
+      if (!source || !routeSessionKey || !routes || (provider !== "claude" && provider !== "codex"))
+        throw new EgressUnavailable();
+
+      // A disabled account may relinquish its pin before dispatch. Only proven
+      // exhaustion permits another attempt after dispatch, never a proxy failure.
+      const exhausted = isQuotaExhausted(this.options.quotas.get(source.id), family, 1, now);
+      if (!exhausted && (source.enabled || attempted.has(source.id))) throw new EgressUnavailable();
+
+      // Check the original project's access, purpose, schedule, cap and auth.
+      // The enabled copy is only for this policy check, never for dispatch.
+      const allowed = this.eligibleEntries(provider, projectId, [{ ...source, enabled: true }],
+        family, now, purpose, true).eligible;
+      if (!allowed.length) throw new EgressUnavailable();
+      unattempted = unattempted.filter(({ account }) => routes.sharesPinnedRoute(routeSessionKey, account.id));
+      if (!unattempted.length) throw new EgressUnavailable();
+    }
     const requestHold = (accountId: string) => freeTier ? null : unattempted.find(e => e.account.id === accountId)?.quota.heldUntil ?? null;
     const ready = unattempted.filter(({ account }) => { const hold = requestHold(account.id); return hold === null || hold <= now; });
     const candidates = ready.length ? ready : [...unattempted].sort((a,b) => (requestHold(a.account.id) ?? 0) - (requestHold(b.account.id) ?? 0)).slice(0,1);
@@ -1955,7 +1959,7 @@ export class AccountPoolHub {
 export function createHub(options: {
   maintenance?: PoolMaintenance;
   accountRoute?: (accountId:string,sessionKey?:string|null)=>Promise<AccountRoute>;
-  quotaRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchQuotaPin">;
+  pinRoutes?: Pick<import("./account-egress.js").AccountEgress, "sharesPinnedRoute" | "switchPinnedAccount">;
   pinnedRouteAccount?: (sessionKey:string)=>string|null;
   nativeAgyManaged?:()=>boolean;
   route: string;
@@ -2083,7 +2087,7 @@ export function createHub(options: {
     vpnPayload: options.vpnPayload,
     guardCheck: options.guardCheck,
     adapters,
-    fetch: options.fetch ?? fetch,fetchIpv4:options.fetchIpv4,accountRoute:options.accountRoute,pinnedRouteAccount:options.pinnedRouteAccount,quotaRoutes:options.quotaRoutes,
+    fetch: options.fetch ?? fetch,fetchIpv4:options.fetchIpv4,accountRoute:options.accountRoute,pinnedRouteAccount:options.pinnedRouteAccount,pinRoutes:options.pinRoutes,
     now: options.now ?? Date.now,
     drainTimeoutMs: options.drainTimeoutMs ?? 3_000,
     onAccountsChanged: options.onAccountsChanged ?? (() => {}),
