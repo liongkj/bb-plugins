@@ -141,7 +141,14 @@ for (const reason of ['disabled', 'removed', 'project', 'purpose', 'quota', 'sha
       reserveDrainHours: null, schedule: { timeZone: 'UTC', intervals: [] } });
     if (reason === 'cap') await f.accounts.setCap(f.a.id, { early: 0, late: 0 });
     const response = await f.request('original', 'claude-sonnet-fixture', reason === 'purpose');
-    expect(response.status).toBe(503); expect(response.headers.get('x-bb-pool-error')).toBe('POOL_EGRESS_UNAVAILABLE');
+    if (reason === 'shared-quota' || reason === 'family') {
+      expect(response.status).toBe(429);
+      expect(response.headers.get('x-bb-pool-error')).toBe('POOL_QUOTA_EXHAUSTED');
+      expect(response.headers.get('x-bb-pool-reset-at')).toBe('2000000000');
+    } else {
+      expect(response.status).toBe(503);
+      expect(response.headers.get('x-bb-pool-error')).toBe('POOL_EGRESS_UNAVAILABLE');
+    }
     expect(f.sends).toEqual([]);
     expect(f.egress().snapshot().pins[f.sessionKey]).toEqual({ accountId: f.a.id, ref: { id: profile.id, version: 1 } });
   });
@@ -229,7 +236,9 @@ it('keeps an assigned Claude thread on its proxy version and refuses a different
   const f=await fixture(); await f.seedAssigned();
   await f.egress().bind(f.b.id,{id:profile.id,version:2});
   f.quotas.put({...f.quotas.get(f.a.id),fiveHourUtilization:1,fiveHourResetAt:2000000000000});
-  expect((await f.request()).status).toBe(503);
+  const response = await f.request();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-bb-pool-reset-at')).toBe('2000000000');
   expect(f.sends).toEqual([]);
   expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
 });
@@ -313,4 +322,55 @@ it('recovers a persisted HTTP proxy pin after restart without using a matching U
   expect((await f.request()).status).toBe(200);
   expect(f.sends).toEqual([{ key: 'fixture-b', assigned: true, model: 'claude-sonnet-fixture' }]);
   expect(f.egress().snapshot().pins[f.sessionKey]).toEqual({ accountId: f.b.id, ref });
+});
+
+
+it.each(['claude', 'codex'] as const)('waits for the first usable %s reset and keeps the saved pin', async provider => {
+  const f = await fixture(provider);
+  f.settings.routingStrategy = 'smart-hybrid';
+  f.settings.switchThreshold = 1;
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  const now = 1900000000000;
+  f.quotas.put({ ...f.quotas.get(f.a.id), fiveHourUtilization: 1, fiveHourResetAt: now + 7200000 });
+  f.quotas.put({ ...f.quotas.get(f.b.id), fiveHourUtilization: 0.47, fiveHourResetAt: now + 3600000,
+    sevenDayUtilization: 1, sevenDayResetAt: now + 22 * 3600000 });
+  const response = await f.request();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-bb-pool-error')).toBe('POOL_QUOTA_EXHAUSTED');
+  expect(response.headers.get('x-should-retry')).toBe('false');
+  expect(response.headers.get('retry-after')).toBe('7199');
+  expect(response.headers.get('x-bb-pool-reset-at')).toBe('1900007200');
+  expect(f.sends).toEqual([]);
+  await f.restart();
+  f.advance(7200000);
+  expect((await f.request()).status).toBe(200);
+  expect(f.sends.map(s => s.key)).toEqual(['fixture-a']);
+  expect(f.versions).toEqual([1]);
+});
+
+it('ends a chain of explicit rejections on the same proxy with a quota wait', async () => {
+  const f = await fixture();
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  f.status(() => 429);
+  const response = await f.request();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-bb-pool-error')).toBe('POOL_QUOTA_EXHAUSTED');
+  expect(response.headers.get('x-bb-pool-reset-at')).toBe('2000000000');
+  expect(f.sends.map(s => s.key)).toEqual(['fixture-a', 'fixture-b']);
+});
+
+it('does not invent a retry time for an unknown reset or a disallowed backup', async () => {
+  const f = await fixture();
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  await f.accounts.setEnabled(f.b.id, false);
+  f.quotas.put({ ...f.quotas.get(f.a.id), fiveHourUtilization: 1, fiveHourResetAt: null });
+  f.quotas.put({ ...f.quotas.get(f.b.id), fiveHourUtilization: 1, fiveHourResetAt: 2000000000000 });
+  const response = await f.request();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('retry-after')).toBeNull();
+  expect(response.headers.get('x-bb-pool-reset-at')).toBeNull();
+  expect(f.sends).toEqual([]);
 });

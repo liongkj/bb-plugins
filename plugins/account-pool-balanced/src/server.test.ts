@@ -206,6 +206,7 @@ describe("official Provider Retry availability integration", () => {
     const fixture = await createFixture({ upstreamUrl: "https://upstream.example" });
     fixture.host.harness.sdk.stub("threads.get", async () => ({
       id: "thread-one",
+      environment: { hostId: "host-one" },
       providerId: "claude-code",
       projectId: "project-one",
     }) as never);
@@ -8898,6 +8899,50 @@ describe("cached provider readiness", () => {
 
 describe('server-owned account egress dispatch',()=>{
   const routeProfile={id:'exit-one',version:1,label:'Test exit',node:'node-one',hostIds:['host-one'],transport:'ssh-connect',endpoint:'http://127.0.0.1:19081',dns:'remote',ipv4:true,ipv6:false,failure:'closed',expectedExit:['192.0.2.1'],assurance:'proxy-enforced'};
+  it('matches pinned quota responses and Provider Retry to the same exit and model', async () => {
+    let now = 1900000000000;
+    const direct = vi.fn(async () => Response.json({}));
+    const f = await createFixture({ upstreamUrl: 'https://model.example', options: { now: () => now, fetch: direct } });
+    const { behavior, sdk } = f.host.harness;
+    sdk.stub('system.config', async () => ({ primaryHostId: 'host-one' }));
+    sdk.stub('threads.get', async () => ({ providerId: 'claude-code', projectId: 'project-one',
+      environment: { hostId: 'host-one' } }) as never);
+    sdk.stub('threads.events.list', async () => [{ data: { requestId: 'latest', execution: { model: 'claude-opus-5-5' } } }] as never);
+    const availability = () => behavior.callRpc('provider-retry.v1.availability', { threadId: 'thread-one', requestId: 'latest' });
+    const ref = { id: routeProfile.id, version: 1 };
+    await behavior.callRpc('egress.configure', routeProfile);
+    await behavior.callRpc('egress.bind', { accountId: f.account.id, ref });
+    const routed = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}));
+    const send = () => behavior.fetchHttp('POST', '/v1/messages', {
+      headers: authHeaders(f.key), body: JSON.stringify({ model: 'claude-opus-5-5', messages: [] }),
+    });
+    const first = await send();
+    expect(first.status).toBe(200);
+    await first.text();
+    const other = await addApiAccount(f, 'fixture-b', 200);
+    now += 2000;
+    const quotas = new QuotaStore(f.host.bb.storage.database());
+    const reset = now + 7200000;
+    const quota = quotas.get(f.account.id);
+    quotas.put({ ...quota, fiveHourUtilization: 1, fiveHourResetAt: now + 10000,
+      familyWeekly: { ...quota.familyWeekly, opus: { utilization: 1, resetAt: reset, status: null, observedAt: now, source: 'header' } } });
+    // An unassigned account is ready but cannot serve this thread.
+    expect(await availability()).toEqual({ kind: 'blocked', retryAt: reset });
+    const blocked = await send();
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get('retry-after')).toBe('7200');
+    expect(await blocked.json()).toMatchObject({ error: { type: 'rate_limit_error', code: 'POOL_QUOTA_EXHAUSTED' } });
+    await behavior.callRpc('egress.bind', { accountId: other.id, ref });
+    expect(await availability()).toEqual({ kind: 'ready' });
+    quotas.put({ ...quotas.get(other.id), sevenDayUtilization: 1, sevenDayResetAt: now + 3600000 });
+    expect(await availability()).toEqual({ kind: 'blocked', retryAt: now + 3600000 });
+    const sooner = await send();
+    expect(sooner.headers.get('retry-after')).toBe('3600');
+    await sooner.text();
+    expect(routed).toHaveBeenCalledOnce();
+    expect(direct).not.toHaveBeenCalled();
+  });
+
   it('wires persisted assigned pins into selection before expired affinity with a different active account',async()=>{
     let clock=1900000000000;
     const direct=vi.fn(async()=>Response.json({id:'fixture-direct'}));
