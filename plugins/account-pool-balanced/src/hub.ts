@@ -197,6 +197,10 @@ class UpstreamConnectionError extends Error {}
 
 class ClientPolicyDenied extends Error {}
 
+function threadRouteKey(provider: PoolProvider, hostId: string, projectId: string | null, threadId: string) {
+  return JSON.stringify([hostId, projectId, threadId, provider]);
+}
+
 export class AccountPoolHub {
   private accepting = false;
   private stopped = new AbortController();
@@ -659,7 +663,8 @@ export class AccountPoolHub {
       affinityKey === null || parsed.parentAffinityId === null
         ? null
         : JSON.stringify([adapter.provider, affinityHost, parsed.parentAffinityId]);
-    const routeSessionKey=threadId===null?affinityKey:JSON.stringify([hostId,projectId,threadId,adapter.provider]);
+    const routeSessionKey = threadId === null ? affinityKey
+      : threadRouteKey(adapter.provider, hostId, projectId, threadId);
     try {
       let pinnedRouteAccountId=routeSessionKey===null?null:this.options.pinnedRouteAccount?.(routeSessionKey)??null;
       if(pinnedRouteAccountId!==null && !candidateIds.has(pinnedRouteAccountId))throw new EgressUnavailable();
@@ -800,8 +805,9 @@ export class AccountPoolHub {
           }
           if (route.assigned && (adapter.provider === "claude" || adapter.provider === "codex") && response.status === 429 &&
               adapter.isQuotaRejection(response.headers) && isQuotaExhausted(observed, family, 1, quotaObservedAt) &&
-              routeSessionKey && accounts.some(a => !attempted.has(a.id) &&
-                this.options.pinRoutes?.sharesPinnedRoute(routeSessionKey, a.id))) {
+              routeSessionKey && this.options.pinRoutes) {
+            // Re-enter selection for same-route failover. If this was the last
+            // attempt, the scoped response below still carries the reset time.
             await this.discardUpstream(upstream, false);
             break;
           }
@@ -934,6 +940,14 @@ export class AccountPoolHub {
         }
       }
       signal.throwIfAborted();
+      if (pinnedRouteAccountId !== null && routeSessionKey !== null && this.options.pinRoutes &&
+          isQuotaExhausted(this.options.quotas.get(pinnedRouteAccountId), family, 1, this.options.now())) {
+        const scoped = this.pinnedAccounts(accounts, routeSessionKey, pinnedRouteAccountId);
+        const response = this.noEligibleResponse(scoped, family, adapter, projectId, request, purpose);
+        // Hand the wait to BB Provider Retry instead of looping in the client.
+        if (response.status === 429) response.headers.set("x-should-retry", "false");
+        return result(response);
+      }
       return result(failure === null
         ? this.noEligibleResponse(accounts, family, adapter, projectId, request, purpose)
         : this.errorResponse(adapter, request,
@@ -1221,7 +1235,11 @@ export class AccountPoolHub {
         family, now, purpose, true).eligible;
       if (!allowed.length) throw new EgressUnavailable();
       unattempted = unattempted.filter(({ account }) => routes.sharesPinnedRoute(routeSessionKey, account.id));
-      if (!unattempted.length) throw new EgressUnavailable();
+      if (!unattempted.length) {
+        // Report confirmed exhaustion only after all other policy gates pass.
+        if (source.enabled && exhausted) return null;
+        throw new EgressUnavailable();
+      }
     }
     const requestHold = (accountId: string) => freeTier ? null : unattempted.find(e => e.account.id === accountId)?.quota.heldUntil ?? null;
     const ready = unattempted.filter(({ account }) => { const hold = requestHold(account.id); return hold === null || hold <= now; });
@@ -1723,6 +1741,12 @@ export class AccountPoolHub {
     return adapter.errorResponse(status, message, headers, request);
   }
 
+  private pinnedAccounts(accounts: readonly Account[], key: string, pinnedId: string): Account[] {
+    // The original pin keeps its saved exit even if its current binding changed.
+    return accounts.filter(account => account.id === pinnedId ||
+      this.options.pinRoutes?.sharesPinnedRoute(key, account.id));
+  }
+
   /**
    * BB Provider Retry query. Never refreshes tokens, sends model requests, or
    * bypasses Balanced's per-account thresholds and project/schedule policy.
@@ -1732,9 +1756,14 @@ export class AccountPoolHub {
     provider: PoolProvider,
     family: ModelFamily,
     projectId: string | null,
+    thread: { hostId: string; threadId: string },
   ): Promise<RetryAvailability> {
     const now = this.options.now();
-    const accounts = (await this.options.accounts.list()).filter(
+    const key = threadRouteKey(provider, thread.hostId, projectId, thread.threadId);
+    const pinnedId = this.options.pinnedRouteAccount?.(key) ?? null;
+    const all = await this.options.accounts.list();
+    const scoped = pinnedId === null ? all : this.pinnedAccounts(all, key, pinnedId);
+    const accounts = scoped.filter(
       account => account.provider === provider && account.enabled &&
         projectTier(account, projectId) !== null,
     );
@@ -1871,10 +1900,6 @@ export class AccountPoolHub {
         return resetAt > now ? [resetAt] : [];
       })
       .sort((left, right) => left - right)[0];
-    // A refusal, not a rate limit with a hint to wait: short pacing has already been sat
-    // out by the selector, so anything reaching here needs a decision from the caller. A
-    // 429 carrying `retry-after` was worse than useless — coding agents honour it in
-    // silence, and an exhausted weekly quota looked like a hang with no error at all.
     const resetAt = next === undefined ? null : new Date(next).toISOString();
     const usable = accounts.filter(account => this.options.quotas.get(account.id).error === null);
     const quotaBlocked = usable.every(account => isQuotaExhausted(this.options.quotas.get(account.id), family, policyThresholds(account, threshold), now));

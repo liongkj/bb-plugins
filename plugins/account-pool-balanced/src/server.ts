@@ -307,7 +307,7 @@ export function createAccountPoolPlugin(
       const stored = await bb.storage.kv.get(`retry-route:${input.threadId}`);
       const routed = z.enum(["claude", "codex"]).safeParse(stored);
       if (!routed.success) return { kind: "not-routed" };
-      const thread = await bb.sdk.threads.get({ threadId: input.threadId });
+      const thread = await bb.sdk.threads.get({ threadId: input.threadId, include: "environment" });
       const expected = routed.data === "claude" ? "claude-code" : "codex";
       if (thread.providerId !== expected ||
           await routing.isBypassed(input.threadId) ||
@@ -321,11 +321,12 @@ export function createAccountPoolPlugin(
         limit: "1",
       });
       const request = failedRequestSchema.safeParse(events[0]?.data);
-      if (!request.success || request.data.requestId !== input.requestId)
+      const hostId = "environment" in thread ? thread.environment?.hostId : undefined;
+      if (!hostId || !request.success || request.data.requestId !== input.requestId)
         return { kind: "unavailable", reason: "source-unavailable" };
       return hub.retryAvailability(
         routed.data, modelFamily(request.data.execution.model),
-        thread.projectId ?? null,
+        thread.projectId ?? null, { hostId, threadId: input.threadId },
       );
     };
     bb.rpc.register(

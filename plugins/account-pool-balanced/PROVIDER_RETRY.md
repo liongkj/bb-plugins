@@ -11,6 +11,12 @@ for **routed Claude Code and Codex threads only**.
 - When all usable accounts are quota- or weekly-cap-blocked, the pool returns
   HTTP 429 and, when known, a retry-after hint. BB Provider Retry may then
   schedule a retry of the **same failed turn**.
+- A pinned Claude or Codex session keeps its saved proxy. After confirmed
+  exhaustion, only an eligible replacement on the same profile and version
+  can take over. If none can, OXI returns a quota 429 with `x-should-retry:
+  false` so the client can end the turn. The reset calculation includes the
+  original pin and matching backups, even after the original account's
+  binding changes. A different exit cannot shorten the wait.
 - The availability RPC checks the exact most recent failed request, provider,
   project and routing state. It returns `blocked` with a conservative next
   reset estimate, `ready` or `unavailable`.
