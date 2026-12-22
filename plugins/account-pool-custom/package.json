@@ -25,8 +25,8 @@
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
-    "zod": "^4.3.6",
-    "undici": "^7.28.0"
+    "zod": "^4.6.6",
+    "undici": "^7.30.1"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.4.87",
@@ -41,6 +41,6 @@
     "react-dom": "^19.0.0",
     "tsx": "^4.20.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^4.1.1"
+    "vitest": "^4.1.11"
   }
 }
