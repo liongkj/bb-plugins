@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const admissionPath = '/api/v1/plugins/account-pool-balanced/http/native/agy';
+const catalogMethods = new Set(['initialize', 'session/new', 'session/list', 'session/close', 'shutdown']);
+const maxFrameLength = 32 * 1024 * 1024;
+
+function readPrivateFile(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) throw Error('Use an absolute path for the private launcher profile or credential');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 16384) {
+      throw Error('Launcher profile or credential must be a private file owned by the executor user');
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readConfig() {
+  if (process.argv.length !== 3) throw Error('Usage: agy-pool-acp.mjs /absolute/path/to/private-profile.json');
+  const profile = JSON.parse(readPrivateFile(process.argv[2]));
+  const { OXI_AGY_NATIVE_REQUIRED: required, OXI_AGY_NATIVE_EXECUTOR: executorId,
+    OXI_AGY_NATIVE_CATALOG_ONLY: catalogOnly, OXI_AGY_NATIVE_URL: url } = process.env;
+  if (required !== '1' || !executorId || profile.executorId !== executorId || !['0', '1'].includes(catalogOnly)) {
+    throw Error('Pooler did not admit this launcher profile for the requested host and project');
+  }
+  if (typeof profile.agy !== 'string' || !isAbsolute(profile.agy)) throw Error('Set the absolute path to the official agy CLI');
+  if (profile.socket !== undefined && (typeof profile.socket !== 'string' || !isAbsolute(profile.socket))) {
+    throw Error('Set an absolute path for the trusted local admission socket');
+  }
+  const endpoint = profile.socket ? null : new URL(url);
+  if (endpoint && (endpoint.protocol !== 'https:' || endpoint.pathname !== admissionPath ||
+      endpoint.search || endpoint.hash || endpoint.username || endpoint.password)) {
+    throw Error('Pooler admission requires a trusted HTTPS endpoint or a private local forwarding socket');
+  }
+  const catalog = catalogOnly === '1';
+  const token = catalog ? readPrivateFile(profile.catalogTokenFile).trim() : process.env.OXI_AGY_NATIVE_TOKEN;
+  if (!token || /\s/.test(token)) throw Error('Pooler did not supply a scoped admission credential');
+  return { ...profile, executorId, catalog, token, endpoint };
+}
+
+class AdmissionTransportError extends Error {}
+
+function admission(config, payload) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload);
+    const headers = { authorization: `Bearer ${config.token}`, 'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body) };
+    const receive = response => {
+      let data = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => {
+        data += chunk;
+        if (data.length > 16384) response.destroy(Error('Pooler admission reply too large'));
+      });
+      response.on('error', () => reject(new AdmissionTransportError('Pooler admission connection was interrupted')));
+      response.on('end', () => {
+        if (response.statusCode !== 200) {
+          reject(Error(`Pooler admission failed (HTTP ${response.statusCode})`));
+          return;
+        }
+        try { resolve(JSON.parse(data)); }
+        catch { reject(Error('Invalid Pooler admission response')); }
+      });
+    };
+    const signal = AbortSignal.timeout(4000);
+    const req = config.socket
+      ? httpRequest({ socketPath: config.socket, path: admissionPath, method: 'POST', headers, signal }, receive)
+      : httpsRequest(config.endpoint, { method: 'POST', headers, signal }, receive);
+    req.on('error', () => reject(new AdmissionTransportError('Pooler admission connection failed')));
+    req.end(body);
+  });
+}
+
+async function* frames(stream) {
+  let pending = '';
+  stream.setEncoding('utf8');
+  for await (const chunk of stream) {
+    pending += chunk;
+    let newline;
+    while ((newline = pending.indexOf('\n')) >= 0) {
+      if (newline > maxFrameLength) throw Error('ACP message exceeds the launcher limit');
+      const line = pending.slice(0, newline);
+      pending = pending.slice(newline + 1);
+      if (line.trim()) yield JSON.parse(line);
+    }
+    if (pending.length > maxFrameLength) throw Error('ACP message exceeds the launcher limit');
+  }
+  if (pending.trim()) throw Error('Incomplete ACP message');
+}
+
+function send(stream, message) {
+  stream.write(JSON.stringify(message) + '\n');
+}
+
+function processGroupExists(pid) {
+  try { process.kill(-pid, 0); return true; }
+  catch (error) {
+    if (error.code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+async function run(config) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OXI_AGY_')));
+  let child;
+  let leaseId;
+  let pending;
+  let shuttingDown;
+  const stop = new AbortController();
+  let tail = Promise.resolve();
+
+  async function release(result) {
+    if (!leaseId) return;
+    const reply = await admission(config, { action: 'release', leaseId, ...result });
+    if (reply.released !== true) throw Error('Pooler did not acknowledge the admission slot release');
+    leaseId = undefined;
+  }
+
+  function shutdown() {
+    shuttingDown ??= (async () => {
+      stop.abort();
+      if (child?.pid && processGroupExists(child.pid)) {
+        process.kill(-child.pid, 'SIGTERM');
+        for (let attempt = 0; attempt < 20 && processGroupExists(child.pid); attempt++) await delay(100);
+        if (processGroupExists(child.pid)) process.kill(-child.pid, 'SIGKILL');
+        for (let attempt = 0; attempt < 20 && processGroupExists(child.pid); attempt++) await delay(100);
+      }
+      await tail.catch(() => {});
+      if (child?.pid && processGroupExists(child.pid)) throw Error('Antigravity did not stop. Pooler will keep the slot quarantined');
+      await release({ stopped: true });
+      process.stdin.destroy();
+    })();
+    return shuttingDown;
+  }
+
+  function fail() {
+    process.exitCode = 1;
+    process.stderr.write('Antigravity Pooler launcher stopped after a process or protocol error.\n');
+    void shutdown().catch(reportShutdownFailure);
+  }
+
+  function startChild() {
+    const args = config.catalog ? ['acp', '--sandbox', '--include-default-customizations=false'] : ['acp', '--sandbox'];
+    child = spawn(config.agy, args, { env, detached: true, stdio: ['pipe', 'pipe', 'inherit'] });
+    child.on('error', fail);
+    child.on('close', () => { if (!stop.signal.aborted) fail(); });
+    child.stdin.on('error', () => { if (!stop.signal.aborted) fail(); });
+    void (async () => {
+      for await (const message of frames(child.stdout)) {
+        if (message?.id === pending?.id && !message?.method && pending) {
+          pending.resolve(message);
+        } else if (config.catalog && message?.method && Object.hasOwn(message, 'id')) {
+          send(child.stdin, { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Catalog discovery cannot request client tools' } });
+        } else {
+          send(process.stdout, message);
+        }
+      }
+    })().catch(fail);
+  }
+
+  async function runRequest(message) {
+    stop.signal.throwIfAborted();
+    const mcpServers = message.params?.mcpServers;
+    if (config.catalog && (!catalogMethods.has(message.method) ||
+        (mcpServers !== undefined && (!Array.isArray(mcpServers) || mcpServers.length !== 0)))) {
+      send(process.stdout, { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Catalog discovery cannot run tasks' } });
+      return;
+    }
+    const deadline = Date.now() + (config.catalog ? 30000 : 120000);
+    const acquire = { action: 'acquire', executorId: config.executorId,
+      sessionId: randomUUID(), kind: config.catalog ? 'catalog' : 'task' };
+    let lease;
+    try { lease = await admission(config, acquire); }
+    catch (error) {
+      if (!(error instanceof AdmissionTransportError)) throw error;
+      // Reuse the same session ID so a lost response cannot allocate a second slot.
+      lease = await admission(config, acquire);
+    }
+    if (typeof lease.leaseId !== 'string' || !lease.leaseId) throw Error('Invalid admission slot');
+    leaseId = lease.leaseId;
+    while (lease.state === 'queued') {
+      if (Date.now() >= deadline) throw Error('Timed out waiting for a Pooler slot');
+      await delay(1000, undefined, { signal: stop.signal });
+      lease = await admission(config, { action: 'poll', leaseId });
+    }
+    if (lease.state !== 'active') throw Error('Pooler did not grant an active slot');
+    stop.signal.throwIfAborted();
+    if (!child) startChild();
+    const result = Promise.withResolvers();
+    pending = { id: message.id, resolve: result.resolve };
+    send(child.stdin, message);
+    let answer;
+    try {
+      while (!answer) {
+        const timer = new AbortController();
+        try {
+          const signal = AbortSignal.any([stop.signal, timer.signal]);
+          const remaining = config.catalog ? Math.min(4000, deadline - Date.now()) : 4000;
+          if (remaining <= 0) throw Error('Timed out reading the Antigravity model catalog');
+          answer = await Promise.race([result.promise, delay(remaining, undefined, { signal })]);
+        } finally { timer.abort(); }
+        if (!answer && (await admission(config, { action: 'poll', leaseId })).state !== 'active') {
+          throw Error('Pooler ended Antigravity admission');
+        }
+      }
+      await release({ completed: true });
+      send(process.stdout, answer);
+    } finally {
+      pending = undefined;
+    }
+  }
+
+  function reportShutdownFailure() {
+    process.exitCode = 1;
+    process.stderr.write('Antigravity Pooler launcher could not confirm slot cleanup.\n');
+    process.stdin.destroy();
+  }
+
+  const onSignal = () => { void shutdown().catch(reportShutdownFailure); };
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
+  process.stdout.on('error', onSignal);
+  try {
+    for await (const message of frames(process.stdin)) {
+      if (message?.method && Object.hasOwn(message, 'id')) {
+        tail = tail.then(() => runRequest(message));
+        void tail.catch(() => { if (!stop.signal.aborted) fail(); });
+      } else if (!config.catalog && message?.method === 'session/cancel') {
+        if (child && pending) send(child.stdin, message);
+        else void shutdown().catch(reportShutdownFailure);
+      } else if (child && pending && !config.catalog && !message?.method) {
+        // Responses to tool and permission requests belong to the current admitted turn.
+        send(child.stdin, message);
+      }
+    }
+  } finally {
+    await shutdown();
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+  }
+}
+
+try {
+  await run(readConfig());
+} catch {
+  process.exitCode = 1;
+  process.stderr.write('Antigravity requires a valid private launcher profile and Pooler admission.\n');
+}
