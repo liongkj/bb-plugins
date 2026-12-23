@@ -21,10 +21,12 @@ import {
   type RankResult,
 } from "@/lib/balance";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { CLEANUP_LABEL, formatAge, formatBytes, keepReason, type BoxReport } from "@/lib/boxes";
 import { cn } from "@/lib/utils";
-import type { PREFERENCES_CHANGED, rpcContract } from "./server";
+import type { BOXES_CHANGED, BoxState, PREFERENCES_CHANGED, rpcContract } from "./server";
 
 const CHANGED: typeof PREFERENCES_CHANGED = "preferences-changed";
+const BOXES: typeof BOXES_CHANGED = "boxes-changed";
 const REFRESH_MS = 5_000;
 const SETTLE_MS = 300;
 
@@ -402,6 +404,118 @@ function BalanceSettings() {
   );
 }
 
+const SHOWN_ARTIFACTS = 4;
+
+function BoxRow({ box, unusedDays }: { box: BoxReport; unusedDays: number }) {
+  const now = Date.now();
+  const kept = keepReason(box, now, unusedDays);
+  const artifacts = box.measure?.artifacts ?? [];
+  const more = artifacts.length - SHOWN_ARTIFACTS;
+  return (
+    <li className="flex flex-col gap-1 px-4 py-3">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="truncate text-sm font-medium text-foreground">
+          {box.projectName} on {box.hostName}
+        </span>
+        <span className="shrink-0 text-sm tabular-nums text-foreground">
+          {box.measure === null ? "Size unknown" : formatBytes(box.measure.sizeBytes)}
+        </span>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Used {formatAge(box.lastUsedAt, now)}
+        {" · "}
+        {kept === null ? "Unused, can be removed" : `Kept: ${kept}`}
+      </p>
+      {artifacts.length === 0 ? null : (
+        <p className="break-words text-xs text-muted-foreground">
+          {artifacts
+            .slice(0, SHOWN_ARTIFACTS)
+            .map((artifact) => `${artifact.path} ${formatBytes(artifact.sizeBytes)}`)
+            .join(" · ")}
+          {more > 0 ? ` · ${more} more` : ""}
+        </p>
+      )}
+    </li>
+  );
+}
+
+function BuildBoxes() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [state, setState] = useState<BoxState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(() => {
+    rpc.call("buildBoxes", null).then(
+      (next) => {
+        setState(next);
+        setError(null);
+      },
+      (cause: unknown) => setError(errorMessage(cause)),
+    );
+  }, [rpc]);
+  useEffect(refresh, [refresh]);
+  useRealtime(BOXES, refresh);
+
+  const scanNow = () => {
+    rpc.call("scanBuildBoxes", null).then(refresh, (cause: unknown) => setError(errorMessage(cause)));
+  };
+
+  const boxes = state?.scan?.boxes ?? [];
+  const disks = new Map(
+    boxes.flatMap((box) => (box.measure === null ? [] : [[box.hostName, box.measure.disk] as const])),
+  );
+  const last = state?.lastCleanup ?? null;
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="text-sm text-muted-foreground">
+          {state === null ? null : (
+            <p>
+              Cleanup: {CLEANUP_LABEL[state.schedule]}
+              {state.schedule === "off" ? "" : ` at 03:00, after ${state.unusedDays} days without use`}.
+              {last === null
+                ? ""
+                : ` Last run ${formatAge(last.at, Date.now())}: ${last.removed.length} removed${last.failed.length === 0 ? "" : `, ${last.failed.length} failed`}.`}
+            </p>
+          )}
+          {[...disks].map(([name, disk]) => (
+            <p key={name}>
+              {name}: {formatBytes(disk.freeBytes)} free of {formatBytes(disk.totalBytes)}
+            </p>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="shrink-0 rounded-md border border-border px-3 py-1.5 text-sm text-foreground hover:bg-accent disabled:opacity-50"
+          disabled={state === null || state.scanning}
+          onClick={scanNow}
+        >
+          {state?.scanning ? "Scanning…" : "Scan now"}
+        </button>
+      </div>
+      {error === null ? null : (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {state === null || boxes.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
+        >
+          {state === null ? "Loading…" : state.scan === null ? "Not scanned yet." : "No build boxes."}
+        </div>
+      ) : (
+        <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+          {boxes.map((box) => (
+            <BoxRow key={box.environmentId} box={box} unusedDays={state.unusedDays} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "auto-balance", component: AutoBalance });
   app.slots.settingsSection({
@@ -410,5 +524,12 @@ export default definePluginApp((app) => {
     description:
       "New threads start on the machine with the most free CPU and memory, weighted by each machine's preference. Machines short of memory or disk are skipped.",
     component: BalanceSettings,
+  });
+  app.slots.settingsSection({
+    id: "build-boxes",
+    title: "Build boxes",
+    description:
+      "Worktrees kept between offloaded builds, so packages and caches are reused. Checked every hour. Choose when unused ones are removed in this plugin's settings.",
+    component: BuildBoxes,
   });
 });

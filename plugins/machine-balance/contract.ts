@@ -2,6 +2,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { MEMORY_PRESSURES } from "./lib/balance.ts";
+import { boxMeasureSchema } from "./lib/boxes.ts";
 
 export const hostResourcesSchema = z.object({
   sampledAt: z.number(),
@@ -19,6 +20,11 @@ export const hostContract = defineRpcContract({
   resources: {
     input: z.null(),
     output: hostResourcesSchema,
+    experimental_retryable: true,
+  },
+  measureBox: {
+    input: z.object({ path: z.string().min(1) }).strict(),
+    output: boxMeasureSchema,
     experimental_retryable: true,
   },
 });

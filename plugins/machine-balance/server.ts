@@ -29,6 +29,20 @@ import {
   type RankResult,
 } from "./lib/balance.ts";
 import { addBuild, buildsSchema, planBuild, type Build, type BuildBox } from "./lib/builds.ts";
+import {
+  CLEANUP_LABEL,
+  CLEANUP_SCHEDULES,
+  boxScanSchema,
+  cleanupRunSchema,
+  formatAge,
+  formatBytes,
+  isCleanupDay,
+  keepReason,
+  type BoxMeasure,
+  type BoxReport,
+  type BoxScan,
+  type CleanupRun,
+} from "./lib/boxes.ts";
 import { OFFLOAD_INSTRUCTIONS } from "./lib/instructions.ts";
 import { alertStatesSchema, nextAlert, observe, type AlertStates } from "./lib/alerts.ts";
 
@@ -49,6 +63,16 @@ const rankResultSchema = z.object({
   ),
 });
 
+const cleanupScheduleSchema = z.enum(CLEANUP_SCHEDULES);
+const boxStateSchema = z.object({
+  scan: boxScanSchema.nullable(),
+  scanning: z.boolean(),
+  schedule: cleanupScheduleSchema,
+  unusedDays: z.number(),
+  lastCleanup: cleanupRunSchema.nullable(),
+});
+export type BoxState = z.infer<typeof boxStateSchema>;
+
 export const rpcContract = defineRpcContract({
   evaluate: {
     input: z.object({ projectId: z.string().min(1).nullable() }).strict(),
@@ -58,10 +82,15 @@ export const rpcContract = defineRpcContract({
     input: z.object({ hostId: z.string().min(1), preference: preferenceSchema }).strict(),
     output: z.object({ hostId: z.string(), preference: preferenceSchema }),
   },
+  buildBoxes: { input: z.null(), output: boxStateSchema },
+  /** Starts a scan and returns at once: measuring can outlast a remote request. */
+  scanBuildBoxes: { input: z.null(), output: z.object({ started: z.literal(true) }) },
 });
 
 /** Realtime channel the settings section refetches on. */
 export const PREFERENCES_CHANGED = "preferences-changed";
+/** Realtime channel the build box section refetches on. */
+export const BOXES_CHANGED = "boxes-changed";
 const PREFERENCES_KEY = "preferences";
 // Stored values are untrusted: an unknown preference reads as Normal, and a
 // malformed record reads as every machine at Normal.
@@ -80,6 +109,10 @@ const gigabytes = (bytes: number | null) => (bytes === null ? "-" : `${(bytes / 
 const BUILDS_KEY = "builds";
 /** The name that marks a kept worktree as a build box; the skill creates it. */
 const BUILD_BOX_NAME = "build-box";
+const SCAN_KEY = "box-scan";
+const CLEANUP_KEY = "box-cleanup";
+const MEASURE_TIMEOUT_MS = 120_000;
+const PAGE = 200;
 
 const normalizeName = (name: string) => name.toLowerCase().replace(/[‘’]/g, "'").trim();
 
@@ -124,12 +157,27 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Tell agents to run heavy work in a child thread on the machine with the most room",
       default: true,
     },
+    buildBoxCleanup: {
+      type: "select",
+      label: "Remove unused build boxes",
+      description: "Runs at 03:00 on the bb server. A box in use, or with work saved nowhere else, is kept.",
+      options: [...CLEANUP_SCHEDULES],
+      experimental_optionLabels: CLEANUP_LABEL,
+      default: "off",
+    },
+    buildBoxUnusedDays: {
+      type: "number",
+      label: "Days without use before a build box may be removed",
+      experimental_schema: z.number().int().min(1).max(3_650),
+      default: 14,
+    },
   });
 
   // bb asks for instructions synchronously, so the setting is kept at hand.
   let { agentOffload } = await settings.get();
   settings.onChange((next) => {
     agentOffload = next.agentOffload;
+    bb.realtime.publish(BOXES_CHANGED, null);
   });
   bb.agents.contributeInstructions(() => (agentOffload ? OFFLOAD_INSTRUCTIONS : null));
 
@@ -243,6 +291,11 @@ export default async function plugin(bb: BbPluginApi) {
       await writePreference(hostId, preference);
       return { hostId, preference };
     },
+    buildBoxes: boxState,
+    scanBuildBoxes() {
+      scanInBackground();
+      return { started: true as const };
+    },
   });
 
   // Alerts -------------------------------------------------------------------
@@ -329,13 +382,21 @@ export default async function plugin(bb: BbPluginApi) {
     return write;
   }
 
+  /** Ready build boxes, of one project or of all. bb returns at most a page at a time. */
+  async function boxEnvironments(projectId?: string, signal?: AbortSignal) {
+    const found: Awaited<ReturnType<typeof bb.sdk.environments.list>> = [];
+    for (let offset = 0; ; offset += PAGE) {
+      const page = await bb.sdk.environments.list({ projectId, status: "ready", limit: PAGE, offset, signal });
+      found.push(...page.filter((entry) => entry.isWorktree && entry.name === BUILD_BOX_NAME));
+      if (page.length < PAGE) return found;
+    }
+  }
+
   /** The project's build boxes that exist now; a deleted one simply drops out. */
   async function buildBoxes(projectId: string, signal?: AbortSignal): Promise<BuildBox[]> {
-    const environments = await bb.sdk.environments.list({ projectId, status: "ready", signal });
+    const environments = await boxEnvironments(projectId, signal);
     return Promise.all(
-      environments
-        .filter((entry) => entry.isWorktree && entry.name === BUILD_BOX_NAME)
-        .map(async (entry) => {
+      environments.map(async (entry) => {
           const threads = await bb.sdk.threads.list({
             environmentId: entry.id,
             includeHidden: true,
@@ -344,6 +405,156 @@ export default async function plugin(bb: BbPluginApi) {
           const busy = threads.some(({ status }) => status !== "idle" && status !== "error");
           return { environmentId: entry.id, hostId: entry.hostId, busy };
         }),
+    );
+  }
+
+  /** Reads one box: its size from its machine, its use from bb and the build log. */
+  async function inspectBox(
+    entry: Awaited<ReturnType<typeof boxEnvironments>>[number],
+    names: { projects: Map<string, string>; hosts: Map<string, string> },
+    builds: readonly Build[],
+  ): Promise<BoxReport> {
+    const readMeasure = async (): Promise<BoxMeasure | null> => {
+      if (entry.path === null) return null;
+      try {
+        return await host.call(
+          "measureBox",
+          { path: entry.path },
+          { hostId: entry.hostId, timeoutMs: MEASURE_TIMEOUT_MS },
+        );
+      } catch (error) {
+        bb.log.warn(`could not measure build box ${entry.id}: ${errorMessage(error)}`);
+        return null;
+      }
+    };
+    const ofBox = { environmentId: entry.id, includeHidden: true };
+    const [measure, open, archived] = await Promise.all([
+      readMeasure(),
+      bb.sdk.threads.list({ ...ofBox, archived: false }),
+      bb.sdk.threads.list({ ...ofBox, archived: true }),
+    ]);
+    return {
+      environmentId: entry.id,
+      projectId: entry.projectId,
+      projectName: names.projects.get(entry.projectId) ?? entry.projectId,
+      hostId: entry.hostId,
+      hostName: names.hosts.get(entry.hostId) ?? entry.hostId,
+      lastUsedAt: Math.max(
+        entry.createdAt,
+        measure?.touchedAt ?? 0,
+        ...[...open, ...archived].map(({ updatedAt }) => updatedAt),
+        ...builds.filter((build) => build.environmentId === entry.id).map((build) => build.finishedAt),
+      ),
+      openThreads: open.length,
+      measure,
+    };
+  }
+
+  async function scanBoxes(): Promise<BoxScan> {
+    const [environments, projects, hosts, builds] = await Promise.all([
+      boxEnvironments(),
+      bb.sdk.projects.list(),
+      bb.sdk.hosts.list({ type: "persistent" }),
+      readBuilds(),
+    ]);
+    const names = {
+      projects: new Map(projects.map(({ id, name }) => [id, name])),
+      hosts: new Map(hosts.map(({ id, name }) => [id, name])),
+    };
+    const boxes = await Promise.all(environments.map((entry) => inspectBox(entry, names, builds)));
+    boxes.sort((a, b) => (b.measure?.sizeBytes ?? 0) - (a.measure?.sizeBytes ?? 0));
+    const scan = { scannedAt: Date.now(), boxes };
+    await bb.storage.kv.set(SCAN_KEY, scan);
+    return scan;
+  }
+
+  // Concurrent callers share one scan, so a click during the hourly one is free.
+  let scanning: Promise<BoxScan> | null = null;
+  function scan(): Promise<BoxScan> {
+    if (scanning !== null) return scanning;
+    const run = scanBoxes().finally(() => {
+      scanning = null;
+      bb.realtime.publish(BOXES_CHANGED, null);
+    });
+    scanning = run;
+    bb.realtime.publish(BOXES_CHANGED, null);
+    return run;
+  }
+  function scanInBackground(): void {
+    scan().catch((error: unknown) => bb.log.warn(`build box scan failed: ${errorMessage(error)}`));
+  }
+
+  async function boxState(): Promise<BoxState> {
+    const [values, storedScan, storedCleanup] = await Promise.all([
+      settings.get(),
+      bb.storage.kv.get<unknown>(SCAN_KEY),
+      bb.storage.kv.get<unknown>(CLEANUP_KEY),
+    ]);
+    return {
+      scan: boxScanSchema.nullable().catch(null).parse(storedScan ?? null),
+      scanning: scanning !== null,
+      schedule: cleanupScheduleSchema.catch("off").parse(values.buildBoxCleanup),
+      unusedDays: values.buildBoxUnusedDays,
+      lastCleanup: cleanupRunSchema.nullable().catch(null).parse(storedCleanup ?? null),
+    };
+  }
+
+  /**
+   * Removes boxes that a fresh scan shows unused. bb itself refuses to delete a
+   * worktree with an open thread, which covers one that starts after the scan.
+   */
+  async function cleanBoxes(unusedDays: number): Promise<CleanupRun> {
+    // A shared scan may have read a box before it was used again.
+    await scanning?.catch(() => undefined);
+    const { boxes } = await scan();
+    const run: CleanupRun = { at: Date.now(), removed: [], failed: [] };
+    for (const box of boxes) {
+      if (keepReason(box, run.at, unusedDays) !== null) continue;
+      try {
+        await bb.sdk.environments.delete({ environmentId: box.environmentId });
+        run.removed.push(box);
+        bb.log.info(`removing unused build box ${box.environmentId} (${box.projectName} on ${box.hostName})`);
+      } catch (error) {
+        run.failed.push({ box, message: errorMessage(error) });
+        bb.log.warn(`could not remove build box ${box.environmentId}: ${errorMessage(error)}`);
+      }
+    }
+    const gone = new Set(run.removed.map(({ environmentId }) => environmentId));
+    await bb.storage.kv.set(SCAN_KEY, {
+      scannedAt: run.at,
+      boxes: boxes.filter(({ environmentId }) => !gone.has(environmentId)),
+    } satisfies BoxScan);
+    await bb.storage.kv.set(CLEANUP_KEY, run);
+    bb.realtime.publish(BOXES_CHANGED, null);
+    return run;
+  }
+
+  bb.background.schedule("build-box-scan", "20 * * * *", async () => {
+    await scan();
+  });
+  bb.background.schedule("build-box-cleanup", "0 3 * * *", async () => {
+    const { schedule, unusedDays } = await boxState();
+    if (isCleanupDay(schedule, new Date())) await cleanBoxes(unusedDays);
+  });
+
+  function boxLines(box: BoxReport, now: number, unusedDays: number): string[] {
+    const { measure } = box;
+    const size = measure === null ? "size unknown" : formatBytes(measure.sizeBytes);
+    const kept = keepReason(box, now, unusedDays);
+    return [
+      `${box.environmentId}  ${box.projectName} on ${box.hostName}  ${size}  used ${formatAge(box.lastUsedAt, now)}  ${kept === null ? "removable" : `kept: ${kept}`}`,
+      ...(measure?.artifacts ?? [])
+        .slice(0, 5)
+        .map((artifact) => `    ${formatBytes(artifact.sizeBytes).padStart(9)}  ${artifact.path}`),
+    ];
+  }
+
+  function diskLines(boxes: readonly BoxReport[]): string[] {
+    const disks = new Map(
+      boxes.flatMap((box) => (box.measure === null ? [] : [[box.hostName, box.measure.disk] as const])),
+    );
+    return [...disks].map(
+      ([name, disk]) => `${name}: ${formatBytes(disk.freeBytes)} free of ${formatBytes(disk.totalBytes)}`,
     );
   }
 
@@ -561,6 +772,75 @@ export default async function plugin(bb: BbPluginApi) {
             };
             await writeBuild(build);
             return { exitCode: 0, stdout: options.json ? JSON.stringify(build) : buildLine(build) };
+          },
+        }),
+        boxes: cliCommand({
+          summary: "Show each build box's size, artifacts and last use, and the disk left",
+          options: {
+            rescan: { type: "boolean", description: "Measure now instead of showing the last scan" },
+            json: jsonOption,
+          },
+          async run({ options }) {
+            const fresh = options.rescan ? await scan() : null;
+            const state = await boxState();
+            const shown = fresh ?? state.scan ?? (await scan());
+            if (options.json) {
+              return { exitCode: 0, stdout: JSON.stringify({ ...state, scan: shown, scanning: false }) };
+            }
+            const now = Date.now();
+            return {
+              exitCode: 0,
+              stdout: [
+                ...(shown.boxes.length === 0
+                  ? ["No build boxes."]
+                  : shown.boxes.flatMap((box) => boxLines(box, now, state.unusedDays))),
+                "",
+                ...diskLines(shown.boxes),
+                `scanned ${formatAge(shown.scannedAt, now)}`,
+                `cleanup: ${CLEANUP_LABEL[state.schedule]}, after ${state.unusedDays} days without use`,
+              ].join("\n"),
+            };
+          },
+        }),
+        clean: cliCommand({
+          summary: "Remove unused build boxes; without --yes, only show which",
+          options: {
+            "unused-days": {
+              type: "integer",
+              min: 1,
+              max: 3_650,
+              description: "Days without use (default: the plugin's setting)",
+            },
+            yes: { type: "boolean", description: "Remove them" },
+            json: jsonOption,
+          },
+          async run({ options }) {
+            const unusedDays = options["unused-days"] ?? (await boxState()).unusedDays;
+            if (!options.yes) {
+              const { boxes } = await scan();
+              const now = Date.now();
+              const removable = boxes.filter((box) => keepReason(box, now, unusedDays) === null);
+              return {
+                exitCode: 0,
+                stdout: options.json
+                  ? JSON.stringify({ removable })
+                  : [
+                      ...boxes.map((box) => boxLines(box, now, unusedDays)[0]),
+                      `${removable.length} of ${boxes.length} would be removed. Add --yes to remove.`,
+                    ].join("\n"),
+              };
+            }
+            const run = await cleanBoxes(unusedDays);
+            return {
+              exitCode: run.failed.length === 0 ? 0 : 1,
+              stdout: options.json
+                ? JSON.stringify(run)
+                : [
+                    ...run.removed.map((box) => `removing ${box.environmentId} (${box.projectName} on ${box.hostName})`),
+                    ...run.failed.map(({ box, message }) => `failed ${box.environmentId}: ${message}`),
+                    `${run.removed.length} removed, ${run.failed.length} failed`,
+                  ].join("\n"),
+            };
           },
         }),
         prefer: cliCommand({
