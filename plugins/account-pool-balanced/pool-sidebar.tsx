@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useState, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import {
   useRpc,
   type ExperimentalSidebarFooterDisclosureProps,
@@ -9,14 +15,91 @@ import type { PoolStatus, AccountSummary } from "./src/contracts.js";
 const COLOR_KEY = "account-pool:sidebar-color";
 const DEFAULT_COLOR = "#2680e8";
 
-function savedColor() {
+const temporaryColors = new Map<string, string | null>();
+
+function readColor(key: string) {
+  if (temporaryColors.has(key)) return temporaryColors.get(key) ?? null;
   try {
-    const value = window.localStorage.getItem(COLOR_KEY);
-    if (value && /^#[0-9a-f]{6}$/i.test(value)) return value;
+    const value = window.localStorage.getItem(key);
+    return value && /^#[0-9a-f]{6}$/i.test(value) ? value : null;
   } catch {
-    // Storage can be unavailable in a restricted browser.
+    return null;
   }
-  return DEFAULT_COLOR;
+}
+
+function subscribe(notify: () => void) {
+  window.addEventListener(COLOR_KEY, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(COLOR_KEY, notify);
+    window.removeEventListener("storage", notify);
+  };
+}
+
+function useColor(id?: string) {
+  const key = id ? COLOR_KEY + ":" + id : COLOR_KEY;
+  const custom = useSyncExternalStore(subscribe, () => readColor(key));
+  const fallback = useSyncExternalStore(subscribe, () => readColor(COLOR_KEY));
+  function changeColor(value: string | null) {
+    if (value !== null && !/^#[0-9a-f]{6}$/i.test(value)) return;
+    try {
+      if (value === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, value);
+      temporaryColors.delete(key);
+    } catch {
+      temporaryColors.set(key, value);
+    }
+    window.dispatchEvent(new Event(COLOR_KEY));
+  }
+  return { color: custom ?? fallback ?? DEFAULT_COLOR, custom, changeColor };
+}
+
+function ColorPicker({ account }: { account?: Account }) {
+  const suffix = account ? " for " + account.name : "";
+  const { color, custom, changeColor } = useColor(account?.id);
+  return (
+    <>
+      {custom !== null && (account || color !== DEFAULT_COLOR) && (
+        <button
+          className="text-muted-foreground hover:text-sidebar-foreground"
+          onClick={() => changeColor(null)}
+          aria-label={"Reset usage color" + suffix}
+          style={account ? { order: 1, fontSize: 15 } : undefined}
+          title="Restore default color"
+        >
+          {account ? "↺" : "Reset"}
+        </button>
+      )}
+      <label
+        className="focus-within:ring-2"
+        title={"Change usage color" + suffix}
+        style={{
+          position: "relative",
+          flexShrink: 0,
+          width: account ? 14 : 18,
+          height: account ? 14 : 18,
+          borderRadius: "50%",
+          background: color,
+          border: "1px solid #8886",
+        }}
+      >
+        <input
+          type="color"
+          aria-label={"Usage color" + suffix}
+          value={color}
+          onChange={(event) => changeColor(event.currentTarget.value)}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            opacity: 0,
+            cursor: "pointer",
+          }}
+        />
+      </label>
+    </>
+  );
 }
 
 function sidebarAccounts(pool: PoolStatus) {
@@ -133,16 +216,6 @@ function Meter({
 export function PoolSidebar({
   dismiss,
 }: ExperimentalSidebarFooterDisclosureProps) {
-  const [color, setColor] = useState(savedColor);
-  function changeColor(value: string) {
-    setColor(value);
-    window.dispatchEvent(new CustomEvent(COLOR_KEY, { detail: value }));
-    try {
-      window.localStorage.setItem(COLOR_KEY, value);
-    } catch {
-      // Keep the current selection for the open panel.
-    }
-  }
   const rpc = useRpc<typeof accountPoolRpcContract>();
   const [accounts, setAccounts] = useState<Account[]>();
   const [failed, setFailed] = useState(false);
@@ -187,42 +260,7 @@ export function PoolSidebar({
         }}
       >
         <strong style={{ flex: 1 }}>OXI Pool</strong>
-        {color !== DEFAULT_COLOR && (
-          <button
-            className="text-muted-foreground hover:text-sidebar-foreground"
-            onClick={() => changeColor(DEFAULT_COLOR)}
-            aria-label="Reset usage color"
-          >
-            Reset
-          </button>
-        )}
-        <label
-          className="focus-within:ring-2"
-          title="Change usage color"
-          style={{
-            position: "relative",
-            width: 18,
-            height: 18,
-            borderRadius: "50%",
-            background: color,
-            border: "1px solid #8886",
-          }}
-        >
-          <input
-            type="color"
-            aria-label="Usage color"
-            value={color}
-            onChange={(event) => changeColor(event.currentTarget.value)}
-            style={{
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              opacity: 0,
-              cursor: "pointer",
-            }}
-          />
-        </label>
+        <ColorPicker />
         <button
           aria-label="Refresh OXI Pool"
           title="Refresh pool status"
@@ -253,49 +291,56 @@ export function PoolSidebar({
           <p style={{ padding: 10 }}>No enabled accounts</p>
         ) : null}
         {accounts?.map((a) => (
-          <section
-            key={a.id}
-            className="border-t border-sidebar-border"
-            style={{ padding: "10px 12px 12px" }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-              <strong className="truncate" title={a.name}>
-                {a.name}
-              </strong>
-              <span
-                className="text-muted-foreground"
-                style={{ textTransform: "capitalize", fontSize: 11 }}
-              >
-                {a.provider}
-              </span>
-              {(a.state !== "ready" || a.active || a.busy) && (
-                <span
-                  style={{
-                    marginLeft: "auto",
-                    fontSize: 11,
-                    borderRadius: 12,
-                    padding: "2px 8px",
-                    background: color + "21",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {a.state !== "ready" ? a.state : a.busy ? "In use" : "Active"}
-                </span>
-              )}
-            </div>
-            {a.windows.length ? (
-              a.windows.map((w) => (
-                <Meter color={color} key={w.minutes} window={w} now={now} />
-              ))
-            ) : (
-              <p className="text-muted-foreground">
-                No session or weekly quota reported
-              </p>
-            )}
-          </section>
+          <AccountRow key={a.id} a={a} now={now} />
         ))}
       </div>
     </div>
+  );
+}
+
+function AccountRow({ a, now }: { a: Account; now: number }) {
+  const { color } = useColor(a.id);
+  return (
+    <section
+      className="border-t border-sidebar-border"
+      style={{ padding: "10px 12px 12px" }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+        <ColorPicker account={a} />
+        <strong className="truncate" title={a.name}>
+          {a.name}
+        </strong>
+        <span
+          className="text-muted-foreground"
+          style={{ textTransform: "capitalize", fontSize: 11 }}
+        >
+          {a.provider}
+        </span>
+        {(a.state !== "ready" || a.active || a.busy) && (
+          <span
+            style={{
+              marginLeft: "auto",
+              fontSize: 11,
+              borderRadius: 12,
+              padding: "2px 8px",
+              background: color + "21",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {a.state !== "ready" ? a.state : a.busy ? "In use" : "Active"}
+          </span>
+        )}
+      </div>
+      {a.windows.length ? (
+        a.windows.map((w) => (
+          <Meter color={color} key={w.minutes} window={w} now={now} />
+        ))
+      ) : (
+        <p className="text-muted-foreground">
+          No session or weekly quota reported
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -304,23 +349,7 @@ const trigger =
   'button:is([data-testid="plugin-sidebar-footer-item-account-pool-balanced-usage"],[aria-label="OXI Pool"])[aria-expanded="false"]';
 
 export function QuotaRing({ account }: { account: AccountSummary | null }) {
-  const [color, setColor] = useState(savedColor);
-  useEffect(() => {
-    const sync = (event: Event) => {
-      const value = event instanceof CustomEvent ? event.detail : null;
-      setColor(
-        typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)
-          ? value
-          : savedColor(),
-      );
-    };
-    window.addEventListener(COLOR_KEY, sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener(COLOR_KEY, sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
+  const { color } = useColor(account?.id);
   const quota = account?.enabled ? ringWindow(account, Date.now()) : undefined;
   if (!quota) return null;
   const percent = Math.max(0, Math.min(100, quota.used));
@@ -339,7 +368,7 @@ export function QuotaRing({ account }: { account: AccountSummary | null }) {
     }
     ${trigger}::after {
       width: 7px; height: 7px; border-radius: 1.5px;
-      background: currentColor; opacity: .38;
+      background: ${color}; opacity: .8;
       transform: translate(-50%, -50%) rotate(45deg);
     }
   `}</style>

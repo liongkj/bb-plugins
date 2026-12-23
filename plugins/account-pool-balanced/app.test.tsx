@@ -1507,3 +1507,30 @@ it("remembers the sidebar color when reopened and restores the original blue", a
   fireEvent.click(second.getByLabelText("Reset usage color"));
   expect(meter.firstElementChild?.getAttribute("style")).toContain("rgb(38, 128, 232)");
 });
+
+it("keeps the collapsed ring on the confirmed account color until that account is reset", async () => {
+  const item = app.experimentalSidebarFooterItems.find(entry => entry.id === "usage");
+  if (item?.kind !== "disclosure") throw new Error("Missing OXI Pool disclosure");
+  const primary = account({ label: "Primary" });
+  const other = account({ id: "22222222-2222-4222-8222-222222222222", label: "Other" });
+  const panel = renderSlot(item, { dismiss: () => {} }, {
+    rpc: { "status.get": () => status([primary, other]) },
+  });
+  const change = (label: string, value: string) =>
+    fireEvent.change(panel.getByLabelText(label), { target: { value } });
+  await panel.findByText("Primary");
+  change("Usage color for Primary", "#ee1133");
+  change("Usage color for Other", "#008844");
+  const header = renderSlot(app.threadHeaderActions[0]!, {
+    threadId: "thread-one", projectId: "project", isCompactViewport: false,
+  }, { rpc: { "thread.account": () => ({ state: "observed", account: primary, lastUsedAt: 1800000000000 }) } });
+  await header.findByRole("button", { name: /Thread subscription: person@example.com/ });
+  const ring = () => Array.from(document.querySelectorAll("style"))
+    .find(style => style.textContent?.includes("plugin-sidebar-footer-item-account-pool-balanced-usage"))?.textContent;
+  expect(ring()).toContain("#ee1133");
+  change("Usage color", "#336699");
+  expect(ring()).toContain("#ee1133");
+  fireEvent.click(panel.getByLabelText("Reset usage color for Primary"));
+  expect(ring()).toContain("#336699");
+  expect((panel.getByLabelText("Usage color for Other") as HTMLInputElement).value).toBe("#008844");
+});
