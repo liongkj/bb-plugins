@@ -1490,3 +1490,20 @@ it("shows only enabled pool accounts in the OXI sidebar", async () => {
   expect(ui.queryByText("Offline")).toBeNull();
   expect(ui.getByRole("meter", { name: "Current session" }).getAttribute("aria-valuenow")).toBe("21");
 });
+
+it("remembers the sidebar color when reopened and restores the original blue", async () => {
+  const item = app.experimentalSidebarFooterItems.find(entry => entry.id === "usage");
+  if (item?.kind !== "disclosure") throw new Error("Missing OXI Pool disclosure");
+  const open = () => renderSlot(item, { dismiss: () => {} }, {
+    rpc: { "status.get": () => status() },
+  });
+  const first = open();
+  await first.findByRole("meter");
+  fireEvent.change(first.getByLabelText("Usage color"), { target: { value: "#119966" } });
+  cleanup();
+  const second = open();
+  const meter = await second.findByRole("meter");
+  expect(meter.firstElementChild?.getAttribute("style")).toContain("rgb(17, 153, 102)");
+  fireEvent.click(second.getByLabelText("Reset usage color"));
+  expect(meter.firstElementChild?.getAttribute("style")).toContain("rgb(38, 128, 232)");
+});

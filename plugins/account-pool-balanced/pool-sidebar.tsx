@@ -6,6 +6,19 @@ import {
 import type { accountPoolRpcContract } from "./src/rpc.js";
 import { pace, windows } from "./src/sidebar-usage.js";
 import type { PoolStatus } from "./src/contracts.js";
+const COLOR_KEY = "account-pool:sidebar-color";
+const DEFAULT_COLOR = "#2680e8";
+
+function savedColor() {
+  try {
+    const value = window.localStorage.getItem(COLOR_KEY);
+    if (value && /^#[0-9a-f]{6}$/i.test(value)) return value;
+  } catch {
+    // Storage can be unavailable in a restricted browser.
+  }
+  return DEFAULT_COLOR;
+}
+
 function sidebarAccounts(pool: PoolStatus) {
   return pool.accounts
     .filter((a) => a.enabled)
@@ -22,9 +35,11 @@ function sidebarAccounts(pool: PoolStatus) {
 type Account = ReturnType<typeof sidebarAccounts>[number];
 
 function Meter({
+  color,
   window: w,
   now,
 }: {
+  color: string;
   window: Account["windows"][number];
   now: number;
 }) {
@@ -64,7 +79,7 @@ function Meter({
         style={{
           height: 7,
           position: "relative",
-          background: "rgba(76,143,221,.17)",
+          background: color + "2b",
           borderRadius: 9,
         }}
       >
@@ -73,7 +88,7 @@ function Meter({
             width: Math.min(100, Math.max(0, w.used)) + "%",
             height: "100%",
             borderRadius: 9,
-            background: "#2680e8",
+            background: color,
           }}
         />
         <span
@@ -118,6 +133,15 @@ function Meter({
 export function PoolSidebar({
   dismiss,
 }: ExperimentalSidebarFooterDisclosureProps) {
+  const [color, setColor] = useState(savedColor);
+  function changeColor(value: string) {
+    setColor(value);
+    try {
+      window.localStorage.setItem(COLOR_KEY, value);
+    } catch {
+      // Keep the current selection for the open panel.
+    }
+  }
   const rpc = useRpc<typeof accountPoolRpcContract>();
   const [accounts, setAccounts] = useState<Account[]>();
   const [failed, setFailed] = useState(false);
@@ -162,6 +186,42 @@ export function PoolSidebar({
         }}
       >
         <strong style={{ flex: 1 }}>OXI Pool</strong>
+        {color !== DEFAULT_COLOR && (
+          <button
+            className="text-muted-foreground hover:text-sidebar-foreground"
+            onClick={() => changeColor(DEFAULT_COLOR)}
+            aria-label="Reset usage color"
+          >
+            Reset
+          </button>
+        )}
+        <label
+          className="focus-within:ring-2"
+          title="Change usage color"
+          style={{
+            position: "relative",
+            width: 18,
+            height: 18,
+            borderRadius: "50%",
+            background: color,
+            border: "1px solid #8886",
+          }}
+        >
+          <input
+            type="color"
+            aria-label="Usage color"
+            value={color}
+            onChange={(event) => changeColor(event.currentTarget.value)}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              opacity: 0,
+              cursor: "pointer",
+            }}
+          />
+        </label>
         <button
           aria-label="Refresh OXI Pool"
           title="Refresh pool status"
@@ -214,7 +274,7 @@ export function PoolSidebar({
                     fontSize: 11,
                     borderRadius: 12,
                     padding: "2px 8px",
-                    background: "rgba(38,128,232,.13)",
+                    background: color + "21",
                     whiteSpace: "nowrap",
                   }}
                 >
@@ -224,7 +284,7 @@ export function PoolSidebar({
             </div>
             {a.windows.length ? (
               a.windows.map((w) => (
-                <Meter key={w.minutes} window={w} now={now} />
+                <Meter color={color} key={w.minutes} window={w} now={now} />
               ))
             ) : (
               <p className="text-muted-foreground">
