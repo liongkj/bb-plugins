@@ -1,9 +1,10 @@
 // T3 Code's host sampler (apps/server/src/resourceTelemetry/HostResources.ts),
 // ported from Effect to plain Node. Runs on each machine inside the bb.host worker.
+// This fork adds memory pressure, swap and disk.
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, statfs } from "node:fs/promises";
 import * as os from "node:os";
-import type { HostResources } from "./balance.ts";
+import type { HostResources, MemoryPressure } from "./balance.ts";
 
 function readCpu() {
   const cpus = os.cpus();
@@ -30,24 +31,101 @@ export function parseVmStat(output: string): number | null {
   return Number.isSafeInteger(available) && Number(pageSize) > 0 ? available : null;
 }
 
-function runVmStat(): Promise<string> {
+// Percent of the last minute that tasks spent waiting for memory. "full" means
+// every runnable task waited at once, so useful work stopped.
+const STALL_SOME_WARNING = 10;
+const STALL_FULL_CRITICAL = 10;
+
+/** Pressure from Linux /proc/pressure/memory; null when the kernel lacks it. */
+export function parseLinuxPressure(output: string): MemoryPressure | null {
+  const some = /^some .*\bavg60=([\d.]+)/m.exec(output)?.[1];
+  const full = /^full .*\bavg60=([\d.]+)/m.exec(output)?.[1];
+  if (some === undefined || full === undefined) return null;
+  if (Number(full) >= STALL_FULL_CRITICAL) return "critical";
+  return Number(some) >= STALL_SOME_WARNING ? "warning" : "normal";
+}
+
+type Memory = Pick<
+  HostResources,
+  "availableMemoryBytes" | "memoryPressure" | "swapUsedBytes" | "swapTotalBytes"
+>;
+
+/** Available memory and swap from Linux /proc/meminfo. */
+export function parseMeminfo(output: string) {
+  const bytes = (field: string) => {
+    const value = new RegExp(`^${field}:\\s+(\\d+)\\s+kB$`, "m").exec(output)?.[1];
+    return value === undefined ? null : Number(value) * 1024;
+  };
+  const swapTotalBytes = bytes("SwapTotal");
+  const swapFree = bytes("SwapFree");
+  return {
+    available: bytes("MemAvailable"),
+    swapTotalBytes,
+    swapUsedBytes: swapTotalBytes === null || swapFree === null ? null : swapTotalBytes - swapFree,
+  };
+}
+
+/**
+ * Pressure level and swap from macOS
+ * `sysctl kern.memorystatus_vm_pressure_level vm.swapusage`.
+ */
+export function parseSysctl(output: string) {
+  const level = /^kern\.memorystatus_vm_pressure_level: (\d+)$/m.exec(output)?.[1];
+  const swap = /^vm\.swapusage: total = ([\d.]+)M\s+used = ([\d.]+)M/m.exec(output);
+  const levels: Record<string, MemoryPressure> = { "1": "normal", "2": "warning", "4": "critical" };
+  const mebibytes = (value: string) => Math.round(Number(value) * 1024 * 1024);
+  return {
+    memoryPressure: (level === undefined ? undefined : levels[level]) ?? null,
+    swapTotalBytes: swap ? mebibytes(swap[1]) : null,
+    swapUsedBytes: swap ? mebibytes(swap[2]) : null,
+  };
+}
+
+function run(file: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
-    execFile("/usr/bin/vm_stat", [], { timeout: 1_000 }, (error, stdout) => {
+    execFile(file, args, { timeout: 1_000 }, (error, stdout) => {
       resolve(error ? "" : stdout);
     });
   });
 }
 
-async function availableMemory(): Promise<number> {
+async function readMemory(): Promise<Memory> {
   // On Windows libuv returns GlobalMemoryStatusEx.ullAvailPhys, including standby memory.
   const fallback = os.freemem();
   if (process.platform === "linux") {
-    const meminfo = await readFile("/proc/meminfo", "utf8").catch(() => "");
-    const available = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
-    return available ? Number(available) * 1024 : fallback;
+    const [meminfo, pressure] = await Promise.all([
+      readFile("/proc/meminfo", "utf8").catch(() => ""),
+      readFile("/proc/pressure/memory", "utf8").catch(() => ""),
+    ]);
+    const { available, ...swap } = parseMeminfo(meminfo);
+    return {
+      availableMemoryBytes: available ?? fallback,
+      memoryPressure: parseLinuxPressure(pressure),
+      ...swap,
+    };
   }
-  if (process.platform === "darwin") return parseVmStat(await runVmStat()) ?? fallback;
-  return fallback;
+  if (process.platform === "darwin") {
+    const [vmStat, sysctl] = await Promise.all([
+      run("/usr/bin/vm_stat", []),
+      run("/usr/sbin/sysctl", ["kern.memorystatus_vm_pressure_level", "vm.swapusage"]),
+    ]);
+    return { availableMemoryBytes: parseVmStat(vmStat) ?? fallback, ...parseSysctl(sysctl) };
+  }
+  return {
+    availableMemoryBytes: fallback,
+    memoryPressure: null,
+    swapUsedBytes: null,
+    swapTotalBytes: null,
+  };
+}
+
+async function readFreeDisk(): Promise<number | null> {
+  try {
+    const { bavail, bsize } = await statfs(os.homedir());
+    return bavail * bsize;
+  } catch {
+    return null;
+  }
 }
 
 async function sample(): Promise<HostResources> {
@@ -62,13 +140,15 @@ async function sample(): Promise<HostResources> {
       ? Math.min(1, Math.max(0, 1 - idleDelta / totalDelta))
       : null;
   const totalMemoryBytes = os.totalmem();
-  const available = await availableMemory();
+  const [memory, freeDiskBytes] = await Promise.all([readMemory(), readFreeDisk()]);
   return {
     sampledAt: Date.now(),
     cpuUtilization,
     cpuCount: cpu.count,
-    availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, available)),
+    ...memory,
+    availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, memory.availableMemoryBytes)),
     totalMemoryBytes,
+    freeDiskBytes,
   };
 }
 

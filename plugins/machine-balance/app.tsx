@@ -247,6 +247,10 @@ function machineDetail(evaluation: Evaluation): string {
   if (sample.totalMemoryBytes > 0) {
     parts.push(`${percent(sample.availableMemoryBytes / sample.totalMemoryBytes)} memory free`);
   }
+  if (sample.memoryPressure !== null && sample.memoryPressure !== "normal") {
+    parts.push(`${sample.memoryPressure} memory pressure`);
+  }
+  if (sample.freeDiskBytes !== null) parts.push(`${Math.round(sample.freeDiskBytes / 1024 ** 3)} GB disk free`);
   return parts.join(" · ");
 }
 
@@ -404,7 +408,7 @@ export default definePluginApp((app) => {
     id: "machines",
     title: "Machines",
     description:
-      "New threads start on the machine with the most free CPU and memory, weighted by each machine's preference.",
+      "New threads start on the machine with the most free CPU and memory, weighted by each machine's preference. Machines short of memory or disk are skipped.",
     component: BalanceSettings,
   });
 });

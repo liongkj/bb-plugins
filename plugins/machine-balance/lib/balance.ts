@@ -1,5 +1,13 @@
 // T3 Code's load-balancing rule (packages/client-runtime/src/load-balancing.ts),
 // ported without framework imports so the server, CLI, app and tests share it.
+// This fork adds memory pressure, swap and disk readings and per-machine limits.
+
+/**
+ * How hard the kernel is working to find memory. Swap in use is not a sign of
+ * this on its own: an idle machine can keep cold pages swapped out for days.
+ */
+export const MEMORY_PRESSURES = ["normal", "warning", "critical"] as const;
+export type MemoryPressure = (typeof MEMORY_PRESSURES)[number];
 
 /** One host sample, the same shape as T3's HostResourcesSnapshot. */
 export type HostResources = {
@@ -8,7 +16,16 @@ export type HostResources = {
   cpuCount: number;
   availableMemoryBytes: number;
   totalMemoryBytes: number;
+  /** null when the platform does not report it. */
+  memoryPressure: MemoryPressure | null;
+  swapUsedBytes: number | null;
+  swapTotalBytes: number | null;
+  /** Free space on the volume holding the home directory; null when unreadable. */
+  freeDiskBytes: number | null;
 };
+
+/** The room a machine must keep free to receive a new thread. */
+export type Limits = { minFreeMemoryBytes: number; minFreeDiskBytes: number };
 
 export const PREFERENCES = ["prefer", "normal", "less-often", "manual-only"] as const;
 export type Preference = (typeof PREFERENCES)[number];
@@ -37,6 +54,8 @@ export const SKIP_REASONS = [
   "stale",
   "cpu-full",
   "memory-full",
+  "memory-pressure",
+  "disk-full",
 ] as const;
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
@@ -47,13 +66,21 @@ export const SKIP_LABEL: Record<SkipReason, string> = {
   "probe-failed": "resource check failed",
   stale: "reading too old",
   "cpu-full": "CPU full",
-  "memory-full": "memory full",
+  "memory-full": "low on memory",
+  "memory-pressure": "memory pressure",
+  "disk-full": "low on disk",
 };
 
 /** Reasons the server decides before any resource sample exists. */
 export type UnavailableReason = Extract<
   SkipReason,
   "offline" | "no-project-source" | "probe-failed"
+>;
+
+/** Reasons that mean the machine itself is overloaded; these raise alerts. */
+export type OverloadReason = Extract<
+  SkipReason,
+  "cpu-full" | "memory-full" | "memory-pressure" | "disk-full"
 >;
 
 type Machine = { hostId: string; name: string; preference: Preference };
@@ -65,6 +92,7 @@ export type Candidate = Machine &
         resources: HostResources;
         /** Server receive time, so clocks on different machines never compare. */
         receivedAt: number;
+        limits: Limits;
       }
     | { kind: "unavailable"; reason: UnavailableReason }
   );
@@ -80,6 +108,29 @@ const MAX_SAMPLE_AGE_MS = 15_000;
 const MAX_CLOCK_SKEW_MS = 5_000;
 const CPU_FULL = 0.95;
 const MEMORY_FULL = 0.05;
+/** A machine under warning pressure still qualifies, at half its score. */
+const WARNING_FACTOR = 0.5;
+
+/**
+ * Why a machine has no room for more work, or null. New-thread picks and
+ * alerts share this rule, so a machine is never skipped for load without it
+ * also counting towards an alert.
+ */
+export function overloadReason(resources: HostResources, limits: Limits): OverloadReason | null {
+  if (resources.memoryPressure === "critical") return "memory-pressure";
+  if (
+    resources.totalMemoryBytes > 0 &&
+    (resources.availableMemoryBytes / resources.totalMemoryBytes <= MEMORY_FULL ||
+      resources.availableMemoryBytes < limits.minFreeMemoryBytes)
+  ) {
+    return "memory-full";
+  }
+  if (resources.freeDiskBytes !== null && resources.freeDiskBytes < limits.minFreeDiskBytes) {
+    return "disk-full";
+  }
+  if (resources.cpuUtilization !== null && resources.cpuUtilization >= CPU_FULL) return "cpu-full";
+  return null;
+}
 
 function evaluate(candidate: Candidate, now: number): Evaluation {
   const { hostId, name, preference } = candidate;
@@ -108,11 +159,12 @@ function evaluate(candidate: Candidate, now: number): Evaluation {
   ) {
     return skip("probe-failed");
   }
-  if (resources.cpuUtilization >= CPU_FULL) return skip("cpu-full");
+  const overload = overloadReason(resources, candidate.limits);
+  if (overload !== null) return skip(overload);
   const memoryAvailable = resources.availableMemoryBytes / resources.totalMemoryBytes;
-  if (memoryAvailable <= MEMORY_FULL) return skip("memory-full");
+  const pressure = resources.memoryPressure === "warning" ? WARNING_FACTOR : 1;
   const score =
-    weight * resources.cpuCount * (1 - resources.cpuUtilization) * memoryAvailable;
+    weight * resources.cpuCount * (1 - resources.cpuUtilization) * memoryAvailable * pressure;
   return { ...machine, resources, kind: "eligible", score };
 }
 

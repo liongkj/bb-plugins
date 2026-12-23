@@ -1,7 +1,8 @@
 // Machine Balance: picks the least-loaded connected machine for a new thread
 // with T3 Code's rule (lib/balance.ts). Each machine reports its own load
 // through the bb.host entry (host.ts); this server ranks them for the app's
-// command and settings section and for the `bb balance` CLI.
+// command and settings section and for the `bb balance` CLI. A background
+// monitor checks the same readings and notifies when a machine stays overloaded.
 import {
   PluginCliError,
   cliCommand,
@@ -10,6 +11,7 @@ import {
   experimental_PluginRpcRefusal,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { hostContract, hostResourcesSchema } from "./contract.ts";
 import {
@@ -22,9 +24,11 @@ import {
   type Candidate,
   type Evaluation,
   type HostResources,
+  type Limits,
   type Preference,
   type RankResult,
 } from "./lib/balance.ts";
+import { alertStatesSchema, nextAlert, observe, type AlertStates } from "./lib/alerts.ts";
 
 const preferenceSchema = z.enum(PREFERENCES);
 const machineFields = {
@@ -64,13 +68,52 @@ const storedPreferencesSchema = z
   .catch({});
 const PROBE_TIMEOUT_MS = 3_000;
 const NAME_WIDTH = 32;
+const ALERTS_KEY = "alerts";
+const MONITOR_INTERVAL_MS = 60_000;
+const GIB = 1024 ** 3;
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
+const gigabytes = (bytes: number | null) => (bytes === null ? "-" : `${(bytes / GIB).toFixed(1)} GB`);
 const normalizeName = (name: string) => name.toLowerCase().replace(/[‘’]/g, "'").trim();
 
 export default function plugin(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
+  const amount = z.number().min(0).max(100_000);
+  const minutes = z.number().int().min(1).max(10_080);
+  const settings = bb.settings.define({
+    minFreeMemoryGb: {
+      type: "number",
+      label: "Minimum free memory (GB)",
+      experimental_schema: amount,
+      default: 4,
+    },
+    serverMinFreeMemoryGb: {
+      type: "number",
+      label: "Minimum free memory on the bb server machine (GB)",
+      experimental_schema: amount,
+      default: 8,
+    },
+    minFreeDiskGb: {
+      type: "number",
+      label: "Minimum free disk (GB)",
+      experimental_schema: amount,
+      default: 10,
+    },
+    alerts: { type: "boolean", label: "Notify when a machine stays overloaded", default: true },
+    alertAfterMinutes: {
+      type: "number",
+      label: "Minutes overloaded before a notification",
+      experimental_schema: minutes,
+      default: 3,
+    },
+    alertCooldownMinutes: {
+      type: "number",
+      label: "Minimum minutes between overload notifications for one machine",
+      experimental_schema: minutes,
+      default: 60,
+    },
+  });
 
   async function readPreferences(): Promise<Record<string, Preference>> {
     return storedPreferencesSchema.parse(await bb.storage.kv.get<unknown>(PREFERENCES_KEY));
@@ -120,11 +163,28 @@ export default function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** The bb server machine keeps more memory free: if it dies, every thread stops. */
+  async function readLimits(signal?: AbortSignal): Promise<(hostId: string) => Limits> {
+    const [values, { primaryHostId }] = await Promise.all([
+      settings.get(),
+      bb.sdk.system.config({ signal }),
+    ]);
+    return (hostId) => ({
+      minFreeMemoryBytes:
+        GIB *
+        (hostId === primaryHostId
+          ? Math.max(values.serverMinFreeMemoryGb, values.minFreeMemoryGb)
+          : values.minFreeMemoryGb),
+      minFreeDiskBytes: GIB * values.minFreeDiskGb,
+    });
+  }
+
   async function evaluate(projectId: string | null, signal?: AbortSignal): Promise<RankResult> {
-    const [hosts, sourceHostIds, preferences] = await Promise.all([
+    const [hosts, sourceHostIds, preferences, limitsFor] = await Promise.all([
       bb.sdk.hosts.list({ type: "persistent", signal }),
       projectHostIds(projectId, signal),
       readPreferences(),
+      readLimits(signal),
     ]);
     const candidates = await Promise.all(
       hosts.map(async (entry): Promise<Candidate> => {
@@ -142,7 +202,7 @@ export default function plugin(bb: BbPluginApi) {
         const sample = await probe(entry.id, signal);
         return sample === null
           ? { ...machine, kind: "unavailable", reason: "probe-failed" }
-          : { ...machine, kind: "probed", ...sample };
+          : { ...machine, kind: "probed", ...sample, limits: limitsFor(entry.id) };
       }),
     );
     return rank(candidates, Date.now());
@@ -164,6 +224,74 @@ export default function plugin(bb: BbPluginApi) {
       }
       await writePreference(hostId, preference);
       return { hostId, preference };
+    },
+  });
+
+  // Alerts -------------------------------------------------------------------
+
+  async function notify(title: string, body: string) {
+    const { channels } = await bb.sdk.plugins.callRpc<{ channels: string[] }>({
+      pluginId: "push-notifications",
+      method: "notifications.send",
+      input: { title, body },
+      outputSchema: z.object({ channels: z.array(z.string()) }),
+    });
+    if (channels.length === 0) bb.log.warn(`no device received: ${title}`);
+  }
+
+  /** One pass over every connected machine, whatever its preference or projects. */
+  async function checkMachines(signal: AbortSignal): Promise<void> {
+    const values = await settings.get();
+    if (!values.alerts) return;
+    const [hosts, limitsFor, stored] = await Promise.all([
+      bb.sdk.hosts.list({ type: "persistent", signal }),
+      readLimits(signal),
+      bb.storage.kv.get<unknown>(ALERTS_KEY),
+    ]);
+    const before = alertStatesSchema.parse(stored);
+    const after: AlertStates = {};
+    await Promise.all(
+      hosts.map(async (entry) => {
+        const previous = before[entry.id] ?? null;
+        const sample = entry.status === "connected" ? await probe(entry.id, signal) : null;
+        // No reading proves neither overload nor recovery, so keep the state.
+        if (sample === null) {
+          if (previous !== null) after[entry.id] = previous;
+          return;
+        }
+        const state = observe(previous, sample.resources, limitsFor(entry.id), sample.receivedAt);
+        const alert = nextAlert(state, entry.name, sample.resources, sample.receivedAt, {
+          afterMs: values.alertAfterMinutes * 60_000,
+          cooldownMs: values.alertCooldownMinutes * 60_000,
+        });
+        if (alert === null) {
+          if (state !== null) after[entry.id] = state;
+          return;
+        }
+        try {
+          await notify(alert.title, alert.body);
+          if (alert.next !== null) after[entry.id] = alert.next;
+        } catch (error) {
+          // The state stays as it was, so the next pass sends this again.
+          bb.log.warn(`could not notify about ${entry.name}: ${errorMessage(error)}`);
+          if (state !== null) after[entry.id] = state;
+        }
+      }),
+    );
+    if (JSON.stringify(after) !== JSON.stringify(before)) await bb.storage.kv.set(ALERTS_KEY, after);
+  }
+
+  bb.background.service("resource-monitor", {
+    async start(signal) {
+      while (!signal.aborted) {
+        try {
+          await checkMachines(signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          bb.log.warn(`resource check failed: ${errorMessage(error)}`);
+        }
+        await sleep(MONITOR_INTERVAL_MS, undefined, { signal }).catch(() => undefined);
+      }
     },
   });
 
@@ -203,15 +331,18 @@ export default function plugin(bb: BbPluginApi) {
         sample === null || sample.cpuUtilization === null ? "-" : percent(sample.cpuUtilization),
         sample === null || sample.totalMemoryBytes <= 0
           ? "-"
-          : percent(sample.availableMemoryBytes / sample.totalMemoryBytes),
+          : `${gigabytes(sample.availableMemoryBytes)} (${percent(sample.availableMemoryBytes / sample.totalMemoryBytes)})`,
+        sample?.memoryPressure ?? "-",
+        gigabytes(sample?.swapUsedBytes ?? null),
+        gigabytes(sample?.freeDiskBytes ?? null),
         outcome(evaluation),
       ];
     });
-    const header = [" ", "MACHINE", "ID", "PREFERENCE", "CORES", "CPU USED", "MEM FREE", "SCORE"];
+    const header = [" ", "MACHINE", "ID", "PREFERENCE", "CORES", "CPU USED", "MEM FREE", "PRESSURE", "SWAP USED", "DISK FREE", "SCORE"];
     const widths = header.map((title, column) =>
       Math.max(title.length, ...rows.map((row) => row[column].length)),
     );
-    const rightAligned = new Set([4, 5, 6]);
+    const rightAligned = new Set([4, 5, 6, 8, 9]);
     const line = (cells: string[]) =>
       cells
         .map((cell, column) =>
@@ -252,7 +383,7 @@ export default function plugin(bb: BbPluginApi) {
       name: "balance",
       summary: "Pick the least-loaded connected machine for a new thread",
       description:
-        "Scores each connected persistent machine as preference weight × cores × idle CPU × free memory, the same rule as T3 Code's load balancing.",
+        "Scores each connected persistent machine as preference weight × cores × idle CPU × free memory, and skips machines short of memory or disk.",
       commands: {
         status: cliCommand({
           summary: "Show every machine's load, preference and score",

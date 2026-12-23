@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { rank, type Candidate, type HostResources, type Preference } from "../lib/balance.ts";
+import { rank, type Candidate, type HostResources, type Limits, type Preference } from "../lib/balance.ts";
 
 const NOW = 1_000_000;
 const GIB = 1024 ** 3;
@@ -12,6 +12,10 @@ function resources(overrides: Partial<HostResources> = {}): HostResources {
     cpuCount: 8,
     availableMemoryBytes: 8 * GIB,
     totalMemoryBytes: 16 * GIB,
+    memoryPressure: "normal",
+    swapUsedBytes: 0,
+    swapTotalBytes: 0,
+    freeDiskBytes: 100 * GIB,
     ...overrides,
   };
 }
@@ -21,8 +25,9 @@ function probed(
   sample: HostResources,
   preference: Preference = "normal",
   receivedAt = NOW,
+  limits: Limits = { minFreeMemoryBytes: 0, minFreeDiskBytes: 0 },
 ): Candidate {
-  return { hostId, name: hostId, preference, kind: "probed", resources: sample, receivedAt };
+  return { hostId, name: hostId, preference, kind: "probed", resources: sample, receivedAt, limits };
 }
 
 // Two example machines: an 18-core server and a 10-core M1.
@@ -134,6 +139,35 @@ describe("rank", () => {
         resources({ availableMemoryBytes: available, totalMemoryBytes: 100 });
       assert.equal(reasonFor(probed("a", sample(5))), "memory-full");
       assert.equal(reasonFor(probed("a", sample(6))), null);
+    });
+
+    test("memory-full below the machine's own minimum, however large the machine", () => {
+      const limits = { minFreeMemoryBytes: 8 * GIB, minFreeDiskBytes: 0 };
+      const sample = (free: number) =>
+        resources({ availableMemoryBytes: free, totalMemoryBytes: 64 * GIB });
+      assert.equal(reasonFor(probed("a", sample(8 * GIB - 1), "prefer", NOW, limits)), "memory-full");
+      assert.equal(reasonFor(probed("a", sample(8 * GIB), "prefer", NOW, limits)), null);
+    });
+
+    test("disk-full below the minimum; an unreadable disk does not skip", () => {
+      const limits = { minFreeMemoryBytes: 0, minFreeDiskBytes: 10 * GIB };
+      const at = (freeDiskBytes: number | null) =>
+        reasonFor(probed("a", resources({ freeDiskBytes }), "normal", NOW, limits));
+      assert.equal(at(10 * GIB - 1), "disk-full");
+      assert.equal(at(10 * GIB), null);
+      assert.equal(at(null), null);
+    });
+
+    test("critical pressure skips; warning pressure halves the score; full swap alone does nothing", () => {
+      assert.equal(reasonFor(probed("a", resources({ memoryPressure: "critical" }))), "memory-pressure");
+      const score = (overrides: Partial<HostResources>) => {
+        const [evaluation] = rank([probed("a", resources(overrides))], NOW).evaluations;
+        return evaluation.kind === "eligible" ? evaluation.score : null;
+      };
+      const normal = score({})!;
+      assert.equal(score({ memoryPressure: "warning" }), normal / 2);
+      assert.equal(score({ memoryPressure: null }), normal);
+      assert.equal(score({ swapUsedBytes: 8 * GIB, swapTotalBytes: 8 * GIB }), normal);
     });
 
     test("probe-failed when the sample has no CPU reading, cores or memory", () => {
