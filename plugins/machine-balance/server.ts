@@ -28,6 +28,7 @@ import {
   type Preference,
   type RankResult,
 } from "./lib/balance.ts";
+import { addBuild, buildsSchema, planBuild, type Build, type BuildBox } from "./lib/builds.ts";
 import { OFFLOAD_INSTRUCTIONS } from "./lib/instructions.ts";
 import { alertStatesSchema, nextAlert, observe, type AlertStates } from "./lib/alerts.ts";
 
@@ -76,6 +77,10 @@ const GIB = 1024 ** 3;
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
 const gigabytes = (bytes: number | null) => (bytes === null ? "-" : `${(bytes / GIB).toFixed(1)} GB`);
+const BUILDS_KEY = "builds";
+/** The name that marks a kept worktree as a build box; the skill creates it. */
+const BUILD_BOX_NAME = "build-box";
+
 const normalizeName = (name: string) => name.toLowerCase().replace(/[‘’]/g, "'").trim();
 
 export default async function plugin(bb: BbPluginApi) {
@@ -308,6 +313,46 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  // Builds -------------------------------------------------------------------
+
+  async function readBuilds(): Promise<Build[]> {
+    return buildsSchema.parse(await bb.storage.kv.get<unknown>(BUILDS_KEY));
+  }
+
+  // One read-modify-write at a time, so two builds ending together both count.
+  let buildWrites: Promise<unknown> = Promise.resolve();
+  function writeBuild(build: Build): Promise<void> {
+    const write = buildWrites.then(async () => {
+      await bb.storage.kv.set(BUILDS_KEY, addBuild(await readBuilds(), build));
+    });
+    buildWrites = write.catch(() => undefined);
+    return write;
+  }
+
+  /** The project's build boxes that exist now; a deleted one simply drops out. */
+  async function buildBoxes(projectId: string, signal?: AbortSignal): Promise<BuildBox[]> {
+    const environments = await bb.sdk.environments.list({ projectId, status: "ready", signal });
+    return Promise.all(
+      environments
+        .filter((entry) => entry.isWorktree && entry.name === BUILD_BOX_NAME)
+        .map(async (entry) => {
+          const threads = await bb.sdk.threads.list({
+            environmentId: entry.id,
+            includeHidden: true,
+            signal,
+          });
+          const busy = threads.some(({ status }) => status !== "idle" && status !== "error");
+          return { environmentId: entry.id, hostId: entry.hostId, busy };
+        }),
+    );
+  }
+
+  function buildLine(build: Build): string {
+    const result = build.exitCode === 0 ? "ok" : `exit ${build.exitCode}`;
+    const caches = build.caches.length === 0 ? "" : `, caches: ${build.caches.join(", ")}`;
+    return `${new Date(build.finishedAt).toISOString()}  ${build.seconds}s  ${result}  ${build.command}  (${build.commit ?? "unknown commit"}${caches})`;
+  }
+
   // CLI ----------------------------------------------------------------------
 
   async function evaluateForCli(projectId: string | undefined, signal?: AbortSignal) {
@@ -426,6 +471,96 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify({ hostId: result.chosenHostId })
                 : result.chosenHostId,
             };
+          },
+        }),
+        plan: cliCommand({
+          summary: "Show where to run a project's next build, and what its last builds there did",
+          options: { project: { ...projectOption, required: true }, json: jsonOption },
+          async run({ options }, ctx) {
+            const [result, boxes, builds] = await Promise.all([
+              evaluateForCli(options.project, ctx.signal),
+              buildBoxes(options.project, ctx.signal),
+              readBuilds(),
+            ]);
+            const { hostId, box } = planBuild(result.evaluations, boxes);
+            if (hostId === null) {
+              throw new PluginCliError(noMachineMessage(result), {
+                code: "no_machine",
+                hint: "Run `bb balance status` for details.",
+              });
+            }
+            const recent = builds.filter(
+              (build) => build.projectId === options.project && build.hostId === hostId,
+            );
+            const name = result.evaluations.find((entry) => entry.hostId === hostId)?.name ?? hostId;
+            const boxText =
+              box === null ? "none yet" : `${box.environmentId}${box.busy ? " (busy)" : ""}`;
+            return {
+              exitCode: 0,
+              stdout: options.json
+                ? JSON.stringify({ hostId, box, builds: recent })
+                : [
+                    `machine: ${name} (${hostId})`,
+                    `build box: ${boxText}`,
+                    recent.length === 0 ? "last builds: none recorded" : "last builds:",
+                    ...recent.map(buildLine),
+                  ].join("\n"),
+            };
+          },
+        }),
+        record: cliCommand({
+          summary: "Remember a finished build that ran in this thread's worktree",
+          options: {
+            command: { type: "string", required: true, description: "The build command that ran" },
+            seconds: {
+              type: "integer",
+              min: 0,
+              max: 604_800,
+              required: true,
+              description: "How long it took",
+            },
+            exit: {
+              type: "integer",
+              min: 0,
+              max: 255,
+              required: true,
+              description: "Its exit code",
+            },
+            commit: { type: "string", description: "The commit it built" },
+            cache: {
+              type: "string",
+              repeatable: true,
+              description: "A folder the next build can reuse (repeatable)",
+            },
+            json: jsonOption,
+          },
+          async run({ options }, ctx) {
+            const thread =
+              ctx.threadId === undefined
+                ? null
+                : await bb.sdk.threads.get({ threadId: ctx.threadId, signal: ctx.signal });
+            if (thread === null || thread.environmentId === null) {
+              throw new PluginCliError("run this inside the thread that did the build", {
+                code: "no_environment",
+              });
+            }
+            const environment = await bb.sdk.environments.get({
+              environmentId: thread.environmentId,
+              signal: ctx.signal,
+            });
+            const build: Build = {
+              projectId: environment.projectId,
+              hostId: environment.hostId,
+              environmentId: environment.id,
+              command: options.command,
+              exitCode: options.exit,
+              seconds: options.seconds,
+              commit: options.commit ?? null,
+              caches: options.cache ?? [],
+              finishedAt: Date.now(),
+            };
+            await writeBuild(build);
+            return { exitCode: 0, stdout: options.json ? JSON.stringify(build) : buildLine(build) };
           },
         }),
         prefer: cliCommand({

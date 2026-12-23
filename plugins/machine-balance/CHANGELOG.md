@@ -9,6 +9,7 @@ First release of the fork in liongkj/bb-plugins.
 - Machines short of memory or disk, or under critical memory pressure, are skipped. The bb server machine keeps a larger memory reserve.
 - A notification when a machine stays overloaded, and another when it has recovered.
 - Agents are told to run heavy work in a child thread on the machine with the most room, with the steps in the bundled skill. Turn it off with `agentOffload`.
+- Offloaded builds go back to a kept worktree (`build-box`) with its packages and caches, and `bb balance plan` and `bb balance record` remember the last builds.
 - `bb balance status` and the settings section show memory pressure and free disk; `status` also shows swap in use.
 
 ## [0.1.0]

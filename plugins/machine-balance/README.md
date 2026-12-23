@@ -64,6 +64,14 @@ While `agentOffload` is on (the default), every agent is told to run full builds
 
 This is guidance to the agent, not a block. The project needs a copy on the other machine (`bb project source add`), and the branch must be pushed.
 
+### Build boxes
+
+The first offloaded build of a project on a machine creates a worktree named `build-box`, and later builds go back to it, so installed packages and build caches are still there. The plugin also remembers the last five builds of each project on each machine: command, time, exit code, commit and cache folders. A machine with a free build box counts as having twice the room when choosing where to build; an overloaded machine is still skipped.
+
+- `bb balance plan --project <id>` shows where the next build would go, and the last builds there.
+- A build box stays, and uses disk, until you run `bb environment delete <id>`.
+- A build box that is in use is not shared: the next build gets a new worktree.
+
 ## What it does not do
 
 It checks load when a thread starts, so it does not stop or move threads that already run, and it does not cap a build's memory. A notification also cannot leave a bb server that has itself frozen.
@@ -104,6 +112,7 @@ bb plugin reload machine-balance
 - `server.ts`: probes machines, ranks them, serves the app's RPCs and the `bb balance` CLI, and stores preferences.
 - `app.tsx`: moves each new-thread draft to the chosen machine, and renders the settings section.
 - `lib/alerts.ts`: the pure rules for when to notify.
+- `lib/builds.ts`: remembered builds and the choice of build box.
 - `lib/instructions.ts`: the text agents receive while `agentOffload` is on.
 - `lib/auto-pick.ts`: the pure rules for that move.
 
