@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0]
+
+First release of the fork in liongkj/bb-plugins.
+
+### Added
+
+- Machines short of memory or disk, or under critical memory pressure, are skipped. The bb server machine keeps a larger memory reserve.
+- A notification when a machine stays overloaded, and another when it has recovered.
+- `bb balance status` and the settings section show memory pressure and free disk; `status` also shows swap in use.
+
 ## [0.1.0]
 
 First release.

@@ -36,4 +36,9 @@ for that project are skipped.
 
 A machine is skipped when it is offline, has no source for the project, is
 `manual-only`, fails its resource check within 3s, has CPU at 95% or more, or
-has 5% or less memory free.
+has 5% or less memory free. It is also skipped when free memory or disk is
+below the plugin's configured minimum, or under critical memory pressure.
+
+The plugin notifies the user when a machine stays overloaded. Do not lower the
+limits (`bb plugin config machine-balance`) to make a machine qualify unless
+the user asks.

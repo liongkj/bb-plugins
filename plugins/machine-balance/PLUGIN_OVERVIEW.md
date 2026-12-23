@@ -14,6 +14,8 @@ across machines.
 - A `bb balance` command and a bundled skill, so agents can spawn child threads
   on the least-busy machine: `bb balance pick --project <id>` prints the
   machine to pass to `bb thread spawn --machine`.
+- A notification when a machine stays overloaded, and another when it recovers,
+  through bb's Push notifications plugin.
 
 ## How it works
 
@@ -21,12 +23,14 @@ Each connected machine samples its own CPU (two readings 200 ms apart) and
 available memory, cached for five seconds. A machine scores preference weight ×
 cores × idle CPU × free memory. It is skipped when it is offline, lacks a
 source for the project, is set to Manual only, does not answer within three
-seconds, has CPU at 95% or more, or has 5% or less memory free. When no
-machine qualifies, the composer stays on bb's usual machine and a notice
+seconds, has CPU at 95% or more, or has 5% or less memory free. It is also
+skipped below a configurable minimum of free memory or disk, or under critical
+memory pressure. When no machine qualifies, the composer stays on bb's usual machine and a notice
 names the reasons.
 
-Preferences are stored in this plugin's storage on the bb server. Nothing
-leaves your machines.
+Preferences are stored in this plugin's storage on the bb server. The
+only thing the plugin sends out is a notification, which carries the machine's
+name and its load. Turn `alerts` off to stop that.
 
 ## Requirements
 
