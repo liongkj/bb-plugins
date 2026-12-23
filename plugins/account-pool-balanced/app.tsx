@@ -1,3 +1,4 @@
+import { PoolSidebar } from "./pool-sidebar";
 import {PoolUpdatePanel} from './pool-update-panel';
 import type { NativeAccounts } from "./src/native-accounts.js";
 import {AccountEgressForm} from "./account-egress-form";
@@ -2903,6 +2904,13 @@ export function ThreadAccountIndicator({ threadId, isCompactViewport }: { thread
 }
 
 export default definePluginApp((app) => {
+  app.experimental_sidebarFooter.register({
+    kind: "disclosure",
+    id: "usage",
+    label: "OXI Pool",
+    icon: "ChartColumn",
+    component: PoolSidebar,
+  });
   app.slots.experimental_threadHeaderAction({ id: "pool-account", title: "Thread subscription", component: ThreadAccountIndicator });
   app.slots.settingsSection({
     id: "accounts",
