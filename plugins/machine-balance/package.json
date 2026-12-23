@@ -1,0 +1,62 @@
+{
+  "name": "bb-plugin-machine-balance",
+  "version": "0.2.0",
+  "description": "Starts new threads on the least-loaded machine with room to spare, and notifies you when a machine stays overloaded.",
+  "license": "MIT",
+  "author": "Jonathan M.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liongkj/bb-plugins.git",
+    "directory": "plugins/machine-balance"
+  },
+  "homepage": "https://github.com/liongkj/bb-plugins/tree/main/plugins/machine-balance#readme",
+  "bugs": {
+    "url": "https://github.com/liongkj/bb-plugins/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "machines",
+    "load-balancing",
+    "remote",
+    "multi-machine"
+  ],
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Machine Balance",
+    "description": "Starts new threads on the least-loaded machine with room to spare, and notifies you when a machine stays overloaded.",
+    "branding": {
+      "icon": "ChartColumn"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p . --noEmit",
+    "check": "tsc -p . --noEmit && node --test test/*.test.ts",
+    "build": "bb plugin build"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "^1.5.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "@radix-ui/react-select": "^2.4.1",
+    "clsx": "^2.1.1",
+    "sonner": "^1.7.4",
+    "tailwind-merge": "^3.7.0"
+  }
+}

@@ -8,6 +8,7 @@ Personal BB plugins maintained in one repository.
 - Auto Settle — settle a thread when its pull request is merged, with or without the BB Sidebar plugin.
 - Close Terminal Button — inspect and close terminal sessions from a thread header.
 - Cloudflare Think — check `cf` (cloudflare.config.ts) and legacy Wrangler Think projects, read local agent state and traces, inspect deployed agents and Agent Memory, and ship version-pinned Think docs.
+- Machine Balance — start new threads on the least-loaded machine with room to spare, and get notified when a machine stays overloaded.
 - Thread Usage — show thread token, cache, and context metrics.
 - Thread Handoffs — show which threads were handed off to which, with sidebar badges and grouped chains.
 - Worktree Cleanup — audit and clean worktrees with human-gated recovery.
