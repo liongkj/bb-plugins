@@ -1,16 +1,17 @@
 {
   "name": "bb-plugin-machine-balance",
-  "version": "0.1.0",
-  "description": "Starts new threads on the least-loaded connected machine, using T3 Code's load-balancing rule.",
+  "version": "0.2.0",
+  "description": "Starts new threads on the least-loaded machine with room to spare, and notifies you when a machine stays overloaded.",
   "license": "MIT",
   "author": "Jonathan M.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Jonathanm10/bb-plugin-machine-balance.git"
+    "url": "git+https://github.com/liongkj/bb-plugins.git",
+    "directory": "plugins/machine-balance"
   },
-  "homepage": "https://github.com/Jonathanm10/bb-plugin-machine-balance#readme",
+  "homepage": "https://github.com/liongkj/bb-plugins/tree/main/plugins/machine-balance#readme",
   "bugs": {
-    "url": "https://github.com/Jonathanm10/bb-plugin-machine-balance/issues"
+    "url": "https://github.com/liongkj/bb-plugins/issues"
   },
   "keywords": [
     "bb-plugin",
@@ -26,7 +27,7 @@
   },
   "bb": {
     "name": "Machine Balance",
-    "description": "Starts new threads on the least-loaded connected machine, using T3 Code's load-balancing rule.",
+    "description": "Starts new threads on the least-loaded machine with room to spare, and notifies you when a machine stays overloaded.",
     "branding": {
       "icon": "ChartColumn"
     },
@@ -35,12 +36,14 @@
     "app": "./app.tsx"
   },
   "scripts": {
-    "test": "node --test test/",
-    "typecheck": "tsc -p . --noEmit"
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p . --noEmit",
+    "check": "tsc -p . --noEmit && node --test test/*.test.ts",
+    "build": "bb plugin build"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.0",
-    "zod": "^4.6.5"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
