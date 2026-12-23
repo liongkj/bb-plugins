@@ -1,4 +1,4 @@
-import { PoolSidebar } from "./pool-sidebar";
+import { PoolSidebar, QuotaRing } from "./pool-sidebar";
 import {PoolUpdatePanel} from './pool-update-panel';
 import type { NativeAccounts } from "./src/native-accounts.js";
 import {AccountEgressForm} from "./account-egress-form";
@@ -2893,6 +2893,7 @@ export function ThreadAccountIndicator({ threadId, isCompactViewport }: { thread
     ? `Last confirmed request: ${label}. ${status.lastUsedAt === null ? "" : new Date(status.lastUsedAt).toLocaleString("en-GB")}. The next request may select another account. Active account requests: ${account?.inFlight ?? 0}.`
     : "The account is selected per request. Only verified pool data is shown here.";
   return <>
+    <QuotaRing account={!error && status?.state === "observed" ? status.account : null} />
     <button type="button" className="max-w-64 truncate text-xs text-muted-foreground" title={details} aria-label={`Thread subscription: ${label}`} onClick={() => setOpen(true)}>{isCompactViewport ? "Pool" : label}</button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogFrame title="Thread subscription" footer={<Button onClick={() => setOpen(false)}>Close</Button>}>

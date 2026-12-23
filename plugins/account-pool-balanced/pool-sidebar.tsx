@@ -4,8 +4,8 @@ import {
   type ExperimentalSidebarFooterDisclosureProps,
 } from "@get-bb/plugin-sdk/app";
 import type { accountPoolRpcContract } from "./src/rpc.js";
-import { pace, windows } from "./src/sidebar-usage.js";
-import type { PoolStatus } from "./src/contracts.js";
+import { pace, windows, ringWindow } from "./src/sidebar-usage.js";
+import type { PoolStatus, AccountSummary } from "./src/contracts.js";
 const COLOR_KEY = "account-pool:sidebar-color";
 const DEFAULT_COLOR = "#2680e8";
 
@@ -136,6 +136,7 @@ export function PoolSidebar({
   const [color, setColor] = useState(savedColor);
   function changeColor(value: string) {
     setColor(value);
+    window.dispatchEvent(new CustomEvent(COLOR_KEY, { detail: value }));
     try {
       window.localStorage.setItem(COLOR_KEY, value);
     } catch {
@@ -295,5 +296,52 @@ export function PoolSidebar({
         ))}
       </div>
     </div>
+  );
+}
+
+// BB accepts only a static icon here. Keep the native button and keyboard controls.
+const trigger =
+  'button:is([data-testid="plugin-sidebar-footer-item-account-pool-balanced-usage"],[aria-label="OXI Pool"])[aria-expanded="false"]';
+
+export function QuotaRing({ account }: { account: AccountSummary | null }) {
+  const [color, setColor] = useState(savedColor);
+  useEffect(() => {
+    const sync = (event: Event) => {
+      const value = event instanceof CustomEvent ? event.detail : null;
+      setColor(
+        typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)
+          ? value
+          : savedColor(),
+      );
+    };
+    window.addEventListener(COLOR_KEY, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(COLOR_KEY, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  const quota = account?.enabled ? ringWindow(account, Date.now()) : undefined;
+  if (!quota) return null;
+  const percent = Math.max(0, Math.min(100, quota.used));
+  return (
+    <style>{`
+    ${trigger} { position: relative; }
+    ${trigger} > svg, ${trigger} > img { opacity: 0 !important; }
+    ${trigger}::before, ${trigger}::after {
+      content: ""; position: absolute; pointer-events: none;
+      top: 50%; left: 50%; transform: translate(-50%, -50%);
+    }
+    ${trigger}::before {
+      width: 20px; height: 20px; border-radius: 50%;
+      background-image: conic-gradient(${color} ${percent}%, rgba(142,142,150,.28) 0);
+      mask: radial-gradient(closest-side,transparent 77%,black 83%);
+    }
+    ${trigger}::after {
+      width: 7px; height: 7px; border-radius: 1.5px;
+      background: currentColor; opacity: .38;
+      transform: translate(-50%, -50%) rotate(45deg);
+    }
+  `}</style>
   );
 }
