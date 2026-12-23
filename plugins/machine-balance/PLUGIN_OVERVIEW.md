@@ -14,6 +14,8 @@ across machines.
 - A `bb balance` command and a bundled skill, so agents can spawn child threads
   on the least-busy machine: `bb balance pick --project <id>` prints the
   machine to pass to `bb thread spawn --machine`.
+- Agents that move heavy builds and tests to the machine with the most room by
+  themselves, in a child thread. Turn `agentOffload` off to stop that.
 - A notification when a machine stays overloaded, and another when it recovers,
   through bb's Push notifications plugin.
 

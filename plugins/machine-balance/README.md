@@ -54,10 +54,19 @@ Once a minute the plugin checks every connected machine, whatever its preference
 | `alerts` | `true` |
 | `alertAfterMinutes` | 3 |
 | `alertCooldownMinutes` | 60 |
+| `agentOffload` | `true` |
 
 Change them in **Settings > Plugins > Machine Balance** or with `bb plugin config machine-balance set <key> <value>`.
 
-What it does not do: it checks load when a thread starts, so it does not stop or move threads that already run, and it does not cap a build's memory. A notification also cannot leave a bb server that has itself frozen.
+## Agents offload heavy work by themselves
+
+While `agentOffload` is on (the default), every agent is told to run full builds, full test suites and large installs in a child thread on the machine with the most room, and not over `ssh`. The bundled `machine-balance` skill has the steps. Agents may start those child threads without asking. An agent picks this up when its session starts, so a session that is already running keeps its old instructions.
+
+This is guidance to the agent, not a block. The project needs a copy on the other machine (`bb project source add`), and the branch must be pushed.
+
+## What it does not do
+
+It checks load when a thread starts, so it does not stop or move threads that already run, and it does not cap a build's memory. A notification also cannot leave a bb server that has itself frozen.
 
 ## Command line
 
@@ -95,6 +104,7 @@ bb plugin reload machine-balance
 - `server.ts`: probes machines, ranks them, serves the app's RPCs and the `bb balance` CLI, and stores preferences.
 - `app.tsx`: moves each new-thread draft to the chosen machine, and renders the settings section.
 - `lib/alerts.ts`: the pure rules for when to notify.
+- `lib/instructions.ts`: the text agents receive while `agentOffload` is on.
 - `lib/auto-pick.ts`: the pure rules for that move.
 
 ## Credits

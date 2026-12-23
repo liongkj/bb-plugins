@@ -28,6 +28,7 @@ import {
   type Preference,
   type RankResult,
 } from "./lib/balance.ts";
+import { OFFLOAD_INSTRUCTIONS } from "./lib/instructions.ts";
 import { alertStatesSchema, nextAlert, observe, type AlertStates } from "./lib/alerts.ts";
 
 const preferenceSchema = z.enum(PREFERENCES);
@@ -77,7 +78,7 @@ const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
 const gigabytes = (bytes: number | null) => (bytes === null ? "-" : `${(bytes / GIB).toFixed(1)} GB`);
 const normalizeName = (name: string) => name.toLowerCase().replace(/[‘’]/g, "'").trim();
 
-export default function plugin(bb: BbPluginApi) {
+export default async function plugin(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const amount = z.number().min(0).max(100_000);
   const minutes = z.number().int().min(1).max(10_080);
@@ -113,7 +114,19 @@ export default function plugin(bb: BbPluginApi) {
       experimental_schema: minutes,
       default: 60,
     },
+    agentOffload: {
+      type: "boolean",
+      label: "Tell agents to run heavy work in a child thread on the machine with the most room",
+      default: true,
+    },
   });
+
+  // bb asks for instructions synchronously, so the setting is kept at hand.
+  let { agentOffload } = await settings.get();
+  settings.onChange((next) => {
+    agentOffload = next.agentOffload;
+  });
+  bb.agents.contributeInstructions(() => (agentOffload ? OFFLOAD_INSTRUCTIONS : null));
 
   async function readPreferences(): Promise<Record<string, Preference>> {
     return storedPreferencesSchema.parse(await bb.storage.kv.get<unknown>(PREFERENCES_KEY));

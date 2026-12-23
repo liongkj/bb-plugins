@@ -111,6 +111,15 @@ describe("plugin", () => {
     worker: { reason: "memory-full", since: Date.now() - minutes * MINUTE, open: false, alertedAt: null },
   });
 
+  test("agents are told to offload heavy work until the setting is turned off", async () => {
+    const { harness } = await start({ worker: fine });
+    const instructions = () =>
+      harness.inspection.registrations.instructionProvider?.({ threadId: "thr_1", projectId: "proj_1" });
+    assert.match(instructions() ?? "", /machine-balance/);
+    await harness.behavior.setSettings({ agentOffload: false });
+    assert.equal(instructions(), null);
+  });
+
   test("the bb server machine needs more free memory than the others", async () => {
     const six = resources({ availableMemoryBytes: 6 * GIB });
     const { harness } = await start({ server: six, worker: six });
