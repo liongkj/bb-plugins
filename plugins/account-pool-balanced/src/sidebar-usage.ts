@@ -41,3 +41,7 @@ export function windows(a: Limits) {
       : [{ minutes, used: Math.round(used * 100), reset: reset ?? null }];
   });
 }
+
+export function ringWindow(account: Limits, now: number) {
+  return windows(account).find((w) => w.reset === null || w.reset > now);
+}
