@@ -1475,3 +1475,18 @@ it.each(['kimi','zai','opencode-go','cursor','devin'] as const)('shows the obser
  const ui=renderSlot(app.threadHeaderActions[0]!,{threadId:'thread-one',projectId:'project',isCompactViewport:false},{rpc:{'thread.account':()=>({state:'observed',account:account({provider,kind:'api-key',email:'other@example.com',label:'Subscription'}),lastUsedAt:1800000000000})}});
  expect(await ui.findByRole('button',{name:/Thread subscription: other@example.com/})).toBeTruthy();
 });
+
+it("shows only enabled pool accounts in the OXI sidebar", async () => {
+  const item = app.experimentalSidebarFooterItems.find(entry => entry.id === "usage");
+  if (item?.kind !== "disclosure") throw new Error("Missing OXI Pool disclosure");
+  const pool = status([
+    account({ label: "Primary" }),
+    account({ id: "22222222-2222-4222-8222-222222222222", label: "Offline", enabled: false }),
+  ]);
+  const ui = renderSlot(item, { dismiss: () => {} }, {
+    rpc: { "status.get": () => pool },
+  });
+  expect(await ui.findByText("Primary")).toBeTruthy();
+  expect(ui.queryByText("Offline")).toBeNull();
+  expect(ui.getByRole("meter", { name: "Current session" }).getAttribute("aria-valuenow")).toBe("21");
+});
