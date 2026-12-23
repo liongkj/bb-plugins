@@ -10,6 +10,7 @@ First release of the fork in liongkj/bb-plugins.
 - A notification when a machine stays overloaded, and another when it has recovered.
 - Agents are told to run heavy work in a child thread on the machine with the most room, with the steps in the bundled skill. Turn it off with `agentOffload`.
 - Offloaded builds go back to a kept worktree (`build-box`) with its packages and caches, and `bb balance plan` and `bb balance record` remember the last builds.
+- A **Build boxes** settings section and `bb balance boxes` show what each box uses, when it was last used and the disk left. Unused boxes can be removed daily, weekly or monthly (`buildBoxCleanup`, off by default) or with `bb balance clean`.
 - `bb balance status` and the settings section show memory pressure and free disk; `status` also shows swap in use.
 
 ## [0.1.0]

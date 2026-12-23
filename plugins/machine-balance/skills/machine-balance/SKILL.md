@@ -53,8 +53,9 @@ install. Run quick or single-file checks here.
        '(.environment // .).status | . == "ready" or . == "error"' >/dev/null; do sleep 3; done
      ```
 
-     The name must be `build-box`. bb keeps this worktree until someone runs
-     `bb environment delete <id>`, so tell the user you created it.
+     The name must be `build-box`. bb keeps this worktree until the plugin's
+     cleanup or `bb environment delete <id>` removes it, so tell the user you
+     created it.
    - `box.busy` is true: do not share it. Use
      `--machine "$machine" --new-environment worktree --base-branch <branch>`.
 
@@ -86,6 +87,10 @@ install. Run quick or single-file checks here.
    finishes, so do not poll it. A child may wait for its turn when its machine is
    at its thread limit.
 
+6. When you have the result and need nothing more from the child thread, archive
+   it: `bb thread archive <id>`. The box and its caches stay. An open thread keeps
+   an unused box from ever being cleaned up.
+
 If a build in the box fails in a way that the code does not explain, repeat it in
 a new worktree before reporting it: a stale cache can be the cause. For a release
 build, always use a new worktree.
@@ -115,6 +120,10 @@ the thread on the local machine.
 - `bb balance plan --project <id> [--json]`: where to run the next build, its
   build box, and the last builds there.
 - `bb balance record ...`: remember a build, from the thread that ran it.
+- `bb balance boxes [--rescan] [--json]`: each build box's size, largest
+  artifacts and last use, and the disk left on its machine.
+- `bb balance clean [--unused-days <n>] [--yes]`: remove unused build boxes.
+  Without `--yes` it only shows which. Use `--yes` only when the user asks.
 - `bb balance pick [--project <id>] [--json]`: the chosen host id only.
 - `bb balance prefer <machine-id-or-name> <prefer|normal|less-often|manual-only>`:
   how often a machine receives new threads. `manual-only` excludes it.

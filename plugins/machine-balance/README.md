@@ -55,6 +55,8 @@ Once a minute the plugin checks every connected machine, whatever its preference
 | `alertAfterMinutes` | 3 |
 | `alertCooldownMinutes` | 60 |
 | `agentOffload` | `true` |
+| `buildBoxCleanup` (`off`, `daily`, `weekly`, `monthly`) | `off` |
+| `buildBoxUnusedDays` | 14 |
 
 Change them in **Settings > Plugins > Machine Balance** or with `bb plugin config machine-balance set <key> <value>`.
 
@@ -69,8 +71,18 @@ This is guidance to the agent, not a block. The project needs a copy on the othe
 The first offloaded build of a project on a machine creates a worktree named `build-box`, and later builds go back to it, so installed packages and build caches are still there. The plugin also remembers the last five builds of each project on each machine: command, time, exit code, commit and cache folders. A machine with a free build box counts as having twice the room when choosing where to build; an overloaded machine is still skipped.
 
 - `bb balance plan --project <id>` shows where the next build would go, and the last builds there.
-- A build box stays, and uses disk, until you run `bb environment delete <id>`.
 - A build box that is in use is not shared: the next build gets a new worktree.
+
+Every hour the plugin measures each build box: its size, the folders git ignores in it (packages, caches, build output), the disk left on its machine, and when it was last used. Last use is the newest of its threads, its recorded builds, its last checkout, and changes at the top of those folders. The **Build boxes** settings section and `bb balance boxes` show the result. bb's own **Storage** page counts these worktrees but does not measure them.
+
+Unused boxes are removed on the schedule you choose with `buildBoxCleanup`, at 03:00 in the bb server's time zone. It is off by default. A box is kept when it:
+
+- was used within `buildBoxUnusedDays`;
+- has a thread that is not archived, even an idle one;
+- has uncommitted files, or commits on no branch, remote or tag;
+- could not be checked, for example because its machine is offline.
+
+The plugin only looks at worktrees named `build-box`, so do not give that name to a worktree you want for something else. To remove boxes by hand, run `bb balance clean` to see which are unused and add `--yes` to remove them, or `bb environment delete <id>` for one box.
 
 ## What it does not do
 
@@ -82,6 +94,8 @@ It checks load when a thread starts, so it does not stop or move threads that al
 bb balance status [--project <id>] [--json]
 bb balance pick [--project <id>] [--json]
 bb balance prefer <machine-id-or-name> <prefer|normal|less-often|manual-only>
+bb balance boxes [--rescan] [--json]
+bb balance clean [--unused-days <n>] [--yes] [--json]
 ```
 
 `status` prints one row per machine with its preference, cores, CPU used, free memory, memory pressure, swap used, free disk, and score or skip reason. `pick` prints the chosen machine ID, and exits non-zero with the reason when no machine qualifies.
@@ -113,6 +127,7 @@ bb plugin reload machine-balance
 - `app.tsx`: moves each new-thread draft to the chosen machine, and renders the settings section.
 - `lib/alerts.ts`: the pure rules for when to notify.
 - `lib/builds.ts`: remembered builds and the choice of build box.
+- `lib/boxes.ts` and `lib/measure-box.ts`: what a build box uses, and when it may be removed.
 - `lib/instructions.ts`: the text agents receive while `agentOffload` is on.
 - `lib/auto-pick.ts`: the pure rules for that move.
 

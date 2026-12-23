@@ -17,7 +17,8 @@ across machines.
 - Agents that move heavy builds and tests to the machine with the most room by
   themselves, in a child thread. Turn `agentOffload` off to stop that.
 - Build boxes: an offloaded build goes back to the worktree of the last one, so
-  its packages and caches are reused.
+  its packages and caches are reused. The settings show each box's size and last
+  use, and can remove unused ones daily, weekly or monthly (off by default).
 - A notification when a machine stays overloaded, and another when it recovers,
   through bb's Push notifications plugin.
 
