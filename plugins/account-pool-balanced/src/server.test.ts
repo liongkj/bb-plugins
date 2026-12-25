@@ -9007,7 +9007,7 @@ describe('server-owned account egress dispatch',()=>{
     await response.text();expect(routed).toHaveBeenCalledOnce();expect(direct).not.toHaveBeenCalled();
   });
 
-  it('prunes egress entries on thread.deleted and via bb pool egress prune while keeping KV compact', async () => {
+  it('prunes only the confirmed deleted thread on thread.deleted while keeping active, hidden, and archived pins and compact KV', async () => {
     const direct = vi.fn(async () => Response.json({ id: 'direct-ok' }));
     const fixture = await createFixture({ upstreamUrl: 'https://model.example', options: { fetch: direct } });
     const { behavior, sdk } = fixture.host.harness;
@@ -9016,10 +9016,11 @@ describe('server-owned account egress dispatch',()=>{
     await behavior.callRpc('egress.bind', { accountId: fixture.account.id, ref: { id: 'exit-one', version: 1 } });
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ id: 'routed-ok' }));
 
-    const keyKeep = await resolveToken(fixture.host, 'host-one', 'thr_keep');
-    const keyDeleteEvent = await resolveToken(fixture.host, 'host-one', 'thr_del_event');
-    const keyDeleteCli = await resolveToken(fixture.host, 'host-one', 'thr_del_cli');
-    for (const token of [keyKeep, keyDeleteEvent, keyDeleteCli]) {
+    const keyActive = await resolveToken(fixture.host, 'host-one', 'thr_active');
+    const keyHidden = await resolveToken(fixture.host, 'host-one', 'thr_hidden');
+    const keyArchived = await resolveToken(fixture.host, 'host-one', 'thr_archived');
+    const keyDeleted = await resolveToken(fixture.host, 'host-one', 'thr_deleted');
+    for (const token of [keyActive, keyHidden, keyArchived, keyDeleted]) {
       const res = await behavior.fetchHttp('POST', '/v1/messages', {
         headers: authHeaders(token),
         body: JSON.stringify({ model: 'claude-opus-5-5', messages: [] }),
@@ -9032,23 +9033,13 @@ describe('server-owned account egress dispatch',()=>{
     expect(kvRaw?.pins).toEqual({});
     expect(kvRaw?.unassigned).toEqual({});
 
-    // Deleting thr_del_event via lifecycle event removes its pin automatically.
-    await behavior.emitThreadEvent('thread.deleted', { thread: { id: 'thr_del_event' } as never });
+    // Confirmed deletion cleanup is scoped strictly to the deleted thread.
+    await behavior.emitThreadEvent('thread.deleted', { thread: { id: 'thr_deleted' } as never });
     const afterEvent = egressStateSchema.parse(await behavior.callRpc('egress.status', null));
-    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_del_event'))).toBe(false);
-    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_keep'))).toBe(true);
-    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_del_cli'))).toBe(true);
-
-    // Manual CLI prune removes thr_del_cli while preserving thr_keep.
-    sdk.stub('threads.list', async (args: { archived?: boolean }) =>
-      (args.archived ? [] : [{ id: 'thr_keep' }]) as never,
-    );
-    const cli = await behavior.runCli(['egress', 'prune', '--json']);
-    expect(cli.exitCode).toBe(0);
-    expect(JSON.parse(cli.stdout)).toEqual({ removedPins: 1, removedUnassigned: 0 });
-    const afterPrune = egressStateSchema.parse(await behavior.callRpc('egress.status', null));
-    expect(Object.keys(afterPrune.pins).some(k => k.includes('thr_del_cli'))).toBe(false);
-    expect(Object.keys(afterPrune.pins).some(k => k.includes('thr_keep'))).toBe(true);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_deleted'))).toBe(false);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_active'))).toBe(true);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_hidden'))).toBe(true);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_archived'))).toBe(true);
   });
 });
 

@@ -1,7 +1,18 @@
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
-import {AccountEgress,EgressUnavailable,egressProfileSchema,extractEgressThreadId} from './account-egress.js';
+import {
+  AccountEgress,
+  EgressUnavailable,
+  classifyThreadForEgressPrune,
+  egressProfileSchema,
+  egressStateSchema,
+  extractEgressThreadId,
+  reconcileDeletedEgressThreads,
+} from './account-egress.js';
 import type {PoolKvStorage} from './core-storage.js';
 import {QUOTA_MIGRATIONS} from './store.js';
 import {createFakePluginHost} from '@get-bb/plugin-sdk/testing';
@@ -156,34 +167,308 @@ it('migrates legacy blocked KV egress state into SQLite and scales past the 240 
  expect(restarted.pinnedAccount(legacyPinKey)).toBe(b);
  expect((await restarted.acquire(b,legacyPinKey)).assigned).toBe(true);
 });
-it('prunes deleted thread keys from SQLite and KV while preserving live and non-thread keys',async()=>{
+it('proves paired-store backup/restore rollback to an old KV-only version on disposable disk stores',async()=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'egress-rollback-paired-'));
+ cleanup.push(()=>fs.rm(dir,{recursive:true,force:true}));
+ const dbPath=path.join(dir,'data.db');
+ const dbBackupPath=path.join(dir,'data.db.bak');
+ const kv=storage();
+ const activeKey=JSON.stringify(['host-one','proj_1','thr_active','claude']);
+ const hiddenKey=JSON.stringify(['host-one','proj_1','thr_hidden','claude']);
+ const archivedKey=JSON.stringify(['host-one','proj_1','thr_archived','claude']);
+ const unassKey=JSON.stringify(['host-one','proj_1','thr_unass','codex']);
+ const preUpgradeKv={
+   schema:1 as const,
+   profiles:[profile],
+   bindings:{[a]:{id:profile.id,version:1}},
+   pins:{
+     [activeKey]:{accountId:a,ref:{id:profile.id,version:1}},
+     [hiddenKey]:{accountId:a,ref:{id:profile.id,version:1}},
+     [archivedKey]:{accountId:a,ref:{id:profile.id,version:1}},
+   },
+   unassigned:{[unassKey]:[b]},
+   assignmentBlocked:false,
+ };
+ await kv.set('account-egress-v1',preUpgradeKv);
+ const preDb=new Database(dbPath);
+ for(const sql of QUOTA_MIGRATIONS.slice(0,-1))preDb.exec(sql);
+ preDb.close();
+
+ // Take a paired backup of both KV and SQLite before upgrading.
+ const kvBackup=structuredClone(await kv.get('account-egress-v1'));
+ await fs.copyFile(dbPath,dbBackupPath);
+
+ // Upgrade: apply new migration and migrate legacy KV pins/unassigned into SQLite.
+ const upgradedDb=new Database(dbPath);
+ upgradedDb.exec(QUOTA_MIGRATIONS.at(-1)!);
+ const upgraded=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,upgradedDb);
+ await upgraded.initialize();
+ const postUpgradeKey=JSON.stringify(['host-one','proj_1','thr_post_upgrade','claude']);
+ expect((await upgraded.acquire(a,postUpgradeKey)).assigned).toBe(true);
+ await upgraded.close();
+ upgradedDb.close();
+
+ // Old KV-only reinstall alone (without restoring paired backup) does NOT retain migrated pins.
+ const naiveDowngrade=new AccountEgress(kv,async()=>'host-one',async()=>true);
+ cleanup.push(()=>naiveDowngrade.close());
+ await naiveDowngrade.initialize();
+ expect(naiveDowngrade.pinnedAccount(activeKey)).toBeNull();
+
+ // Restoring the paired KV + SQLite backup restores full pre-upgrade state for old KV-only code.
+ await kv.set('account-egress-v1',structuredClone(kvBackup));
+ await fs.copyFile(dbBackupPath,dbPath);
+ const rolledBack=new AccountEgress(kv,async()=>'host-one',async()=>true);
+ cleanup.push(()=>rolledBack.close());
+ await rolledBack.initialize();
+ for(const key of [activeKey,hiddenKey,archivedKey]){
+   expect(rolledBack.pinnedAccount(key)).toBe(a);
+   expect((await rolledBack.acquire(a,key)).profile?.version).toBe(1);
+   await expect(rolledBack.acquire(b,key)).rejects.toBeInstanceOf(EgressUnavailable);
+ }
+ expect((await rolledBack.acquire(b,unassKey)).assigned).toBe(false);
+});
+
+it('proves reverse migration (exportToLegacyKv) for downgrade rollback and fails closed over 240 KiB',async()=>{
+ const kv=storage(),db=createTestDb();
+ const oldPin=JSON.stringify(['host-one','proj_1','thr_old_pin','claude']);
+ const oldUnass=JSON.stringify(['host-one','proj_1','thr_old_unass','codex']);
+ await kv.set('account-egress-v1',{
+   schema:1,
+   profiles:[profile],
+   bindings:{[a]:{id:profile.id,version:1},[b]:{id:profile.id,version:1}},
+   pins:{[oldPin]:{accountId:a,ref:{id:profile.id,version:1}}},
+   unassigned:{[oldUnass]:[b]},
+   assignmentBlocked:false,
+ });
+ const upgraded=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);
+ cleanup.push(()=>upgraded.close());
+ await upgraded.initialize();
+ const newPin=JSON.stringify(['host-one','proj_1','thr_new_pin','claude']);
+ expect((await upgraded.acquire(a,newPin)).assigned).toBe(true);
+ await upgraded.switchPinnedAccount(oldPin,a,b);
+
+ // Reverse-migrate SQLite back into legacy KV before downgrading to KV-only code.
+ const exported=await upgraded.exportToLegacyKv();
+ expect(exported.ok).toBe(true);
+ if(exported.ok){
+   expect(exported.pins).toBe(2);
+   expect(exported.unassigned).toBe(1);
+   expect(exported.bytes).toBeLessThan(240*1024);
+ }
+ const kvOnlyAfterDowngrade=new AccountEgress(kv,async()=>'host-one',async()=>true);
+ cleanup.push(()=>kvOnlyAfterDowngrade.close());
+ await kvOnlyAfterDowngrade.initialize();
+ expect(kvOnlyAfterDowngrade.pinnedAccount(oldPin)).toBe(b);
+ expect(kvOnlyAfterDowngrade.pinnedAccount(newPin)).toBe(a);
+ expect((await kvOnlyAfterDowngrade.acquire(b,oldPin)).profile?.version).toBe(1);
+ expect((await kvOnlyAfterDowngrade.acquire(a,newPin)).profile?.version).toBe(1);
+ expect((await kvOnlyAfterDowngrade.acquire(b,oldUnass)).assigned).toBe(false);
+
+ // If SQLite grows past the 240 KiB legacy KV limit, exportToLegacyKv fails closed without mutating KV.
+ const kvBeforeOverflow=structuredClone(await kv.get('account-egress-v1'));
+ for(let i=0;i<220;i++){
+   await upgraded.acquire(a,JSON.stringify(['host-one','proj_1',`thr_big_${i}_${'x'.repeat(1100)}`,'claude']));
+ }
+ const refused=await upgraded.exportToLegacyKv();
+ expect(refused.ok).toBe(false);
+ if(!refused.ok)expect(refused.bytes).toBeGreaterThan(240*1024);
+ expect(await kv.get('account-egress-v1')).toEqual(kvBeforeOverflow);
+});
+
+it('recovers idempotently after interruption between SQLite copy and KV shrink',async()=>{
+ const baseKv=storage(),db=createTestDb();
+ const pinKey=JSON.stringify(['host-one','proj_1','thr_interrupt_pin','claude']);
+ const unassKey=JSON.stringify(['host-one','proj_1','thr_interrupt_unass','codex']);
+ await baseKv.set('account-egress-v1',{
+   schema:1,
+   profiles:[profile],
+   bindings:{[a]:{id:profile.id,version:1}},
+   pins:{[pinKey]:{accountId:a,ref:{id:profile.id,version:1}}},
+   unassigned:{[unassKey]:[b]},
+   assignmentBlocked:true,
+ });
+ let failKvSet=true;
+ const flakyKv:PoolKvStorage={
+   get:k=>baseKv.get(k),
+   set:async(k,v)=>{
+     if(failKvSet && k==='account-egress-v1')throw new Error('simulated crash before KV shrink');
+     await baseKv.set(k,v);
+   },
+   delete:k=>baseKv.delete(k),
+   list:p=>baseKv.list(p),
+ };
+ const crashed=new AccountEgress(flakyKv,async()=>'host-one',async()=>true,undefined,db);
+ cleanup.push(()=>crashed.close());
+ await expect(crashed.initialize()).rejects.toThrow('simulated crash before KV shrink');
+
+ // SQLite already received the copied rows while KV still holds the unshrunk legacy blob.
+ expect((db.prepare('SELECT count(*) as c FROM egress_pins').get() as {c:number}).c).toBe(1);
+ expect((db.prepare('SELECT count(*) as c FROM egress_unassigned').get() as {c:number}).c).toBe(1);
+ const unshrunkKv=egressStateSchema.parse(await baseKv.get('account-egress-v1'));
+ expect(Object.keys(unshrunkKv.pins)).toEqual([pinKey]);
+ expect(Object.keys(unshrunkKv.unassigned)).toEqual([unassKey]);
+ expect(unshrunkKv.assignmentBlocked).toBe(true);
+
+ // Restart against the same KV + SQLite: initialize completes idempotently and shrinks KV.
+ failKvSet=false;
+ const recovered=new AccountEgress(flakyKv,async()=>'host-one',async()=>true,undefined,db);
+ cleanup.push(()=>recovered.close());
+ await recovered.initialize();
+ expect((db.prepare('SELECT count(*) as c FROM egress_pins').get() as {c:number}).c).toBe(1);
+ expect((db.prepare('SELECT count(*) as c FROM egress_unassigned').get() as {c:number}).c).toBe(1);
+ const shrunkKv=egressStateSchema.parse(await baseKv.get('account-egress-v1'));
+ expect(shrunkKv.pins).toEqual({});
+ expect(shrunkKv.unassigned).toEqual({});
+ expect(shrunkKv.assignmentBlocked).toBe(false);
+ expect(recovered.snapshot().assignmentBlocked).toBe(false);
+ expect((await recovered.acquire(a,pinKey)).profile?.version).toBe(1);
+ expect((await recovered.acquire(b,unassKey)).assigned).toBe(false);
+});
+
+it('preserves pin continuity for active, hidden, and archived threads across migration, restart, and confirmed-deletion prune',async()=>{
  expect(extractEgressThreadId(JSON.stringify(['host-one','proj_1','thr_abc','claude']))).toBe('thr_abc');
  expect(extractEgressThreadId(JSON.stringify(['host-one',null,'thr_root','codex']))).toBe('thr_root');
  expect(extractEgressThreadId(JSON.stringify(['claude','host-one','session:123']))).toBeNull();
  expect(extractEgressThreadId('plain-key')).toBeNull();
 
  const kv=storage(),db=createTestDb();
+ const activePin=JSON.stringify(['host-one','proj_1','thr_active','claude']);
+ const hiddenPin=JSON.stringify(['host-one','proj_1','thr_hidden','claude']);
+ const archivedPin=JSON.stringify(['host-one','proj_1','thr_archived','claude']);
+ const dead404Pin=JSON.stringify(['host-one','proj_1','thr_dead_404','claude']);
+ const deadSoftUnass=JSON.stringify(['host-one','proj_1','thr_dead_soft','codex']);
+ const nonThread=JSON.stringify(['codex','host-one','session:external']);
+ await kv.set('account-egress-v1',{
+   schema:1,
+   profiles:[profile],
+   bindings:{[a]:{id:profile.id,version:1}},
+   pins:{
+     [activePin]:{accountId:a,ref:{id:profile.id,version:1}},
+     [hiddenPin]:{accountId:a,ref:{id:profile.id,version:1}},
+     [archivedPin]:{accountId:a,ref:{id:profile.id,version:1}},
+     [dead404Pin]:{accountId:a,ref:{id:profile.id,version:1}},
+   },
+   unassigned:{[deadSoftUnass]:[b],[nonThread]:[b]},
+   assignmentBlocked:false,
+ });
+
  const e=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>e.close());
  await e.initialize();
- await e.configure(profile);await e.bind(a,{id:profile.id,version:1});
- const livePin=JSON.stringify(['host-one','proj_1','thr_live','claude']);
- const deadPin=JSON.stringify(['host-one','proj_1','thr_dead','claude']);
- const deadUnass=JSON.stringify(['host-one','proj_1','thr_dead2','codex']);
- const nonThread=JSON.stringify(['codex','host-one','session:external']);
- await e.acquire(a,livePin);
- await e.acquire(a,deadPin);
- await e.acquire(b,deadUnass);
- await e.acquire(b,nonThread);
+ await e.configure({...profile,version:2,endpoint:'http://127.0.0.1:19082'});
+ await e.bind(a,{id:profile.id,version:2});
 
- const pruned=await e.pruneMissingThreads(async()=>new Set(['thr_live']));
- expect(pruned).toEqual({removedPins:1,removedUnassigned:1});
- expect(e.snapshot().pins[livePin]).toBeDefined();
- expect(e.snapshot().pins[deadPin]).toBeUndefined();
- expect(e.snapshot().unassigned[deadUnass]).toBeUndefined();
- expect(e.snapshot().unassigned[nonThread]).toEqual([b]);
+ const pruned=await reconcileDeletedEgressThreads(e,{
+   list:async({archived,includeHidden})=>{
+     expect(includeHidden).toBe(true);
+     return archived?[{id:'thr_archived'}]:[{id:'thr_active'},{id:'thr_hidden'}];
+   },
+   get:async({threadId})=>{
+     if(threadId==='thr_dead_404')throw Object.assign(new Error('not found'),{status:404,code:'thread_not_found'});
+     if(threadId==='thr_dead_soft')return {deletedAt:1700000000000};
+     return {deletedAt:null};
+   },
+ });
+ expect(pruned).toEqual({removedPins:1,removedUnassigned:1,preservedUncertain:0});
 
  const restarted=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>restarted.close());
  await restarted.initialize();
- expect(Object.keys(restarted.snapshot().pins)).toEqual([livePin]);
- expect(Object.keys(restarted.snapshot().unassigned)).toEqual([nonThread]);
+ // Active, hidden, and archived threads all retain their v1 pin and fail closed on account mismatch.
+ for(const key of [activePin,hiddenPin,archivedPin]){
+   expect(restarted.pinnedAccount(key)).toBe(a);
+   expect((await restarted.acquire(a,key)).profile?.version).toBe(1);
+   await expect(restarted.acquire(b,key)).rejects.toBeInstanceOf(EgressUnavailable);
+ }
+ expect(restarted.snapshot().pins[dead404Pin]).toBeUndefined();
+ expect(restarted.snapshot().unassigned[deadSoftUnass]).toBeUndefined();
+ expect(restarted.snapshot().unassigned[nonThread]).toEqual([b]);
+});
+
+it('multi-page concurrent archive and reorder regression: preserves omitted live threads and all uncertain omissions',async()=>{
+ const kv=storage(),db=createTestDb();
+ const e=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>e.close());
+ await e.initialize();
+ await e.configure(profile);await e.bind(a,{id:profile.id,version:1});
+
+ const keyOf=(tid:string,provider:'claude'|'codex'='claude')=>JSON.stringify(['host-one','proj_1',tid,provider]);
+ // Multi-page active list (pageLimit = 5): 12 active threads across 3 offset pages.
+ const activeList=['t0','t1','t2','t3','t4','t5','thr_reordered','thr_archived_mid','t8','t9','t10','t11'];
+ const archivedList=['arch0'];
+ const allRecords=new Map<string,{deletedAt:number|null}>([
+   ...activeList.map(id=>[id,{deletedAt:null}] as const),
+   ...archivedList.map(id=>[id,{deletedAt:null}] as const),
+   ['thr_confirmed_soft',{deletedAt:1700000000000}],
+ ]);
+
+ for(const tid of ['thr_reordered','thr_archived_mid','thr_uncertain_503','thr_uncertain_404_generic','thr_uncertain_network','thr_confirmed_404']){
+   await e.acquire(a,keyOf(tid,'claude'));
+ }
+ await e.acquire(b,keyOf('thr_confirmed_soft','codex'));
+
+ // Simulate concurrent mutations while offset-paging:
+ // - After page 0 of active is read, thr_reordered jumps to index 0 (already scanned)
+ //   and thr_archived_mid moves out of active before page 1 is read; and archived list
+ //   also omits thr_archived_mid because it was archived only after archived page scan
+ //   or pushed past its offset.
+ const observedListed=new Set<string>();
+ let mutatedActive=false;
+ const mockThreads={
+   list:async({archived,limit,offset}:{archived:boolean;includeHidden:boolean;limit:number;offset:number})=>{
+     if(!archived){
+       const page=activeList.slice(offset,offset+limit).map(id=>({id}));
+       for(const row of page)observedListed.add(row.id);
+       if(offset===0 && !mutatedActive){
+         mutatedActive=true;
+         // Move thr_reordered from index 6 -> index 0 (already passed by offset=5).
+         activeList.splice(activeList.indexOf('thr_reordered'),1);
+         activeList.unshift('thr_reordered');
+         // Archive thr_archived_mid out of active list; place at index 0 of archived
+         // while simulating archived scan missing it too.
+         activeList.splice(activeList.indexOf('thr_archived_mid'),1);
+       }
+       return page;
+     }
+     const page=archivedList.slice(offset,offset+limit).map(id=>({id}));
+     for(const row of page)observedListed.add(row.id);
+     return page;
+   },
+   get:async({threadId}:{threadId:string})=>{
+     if(threadId==='thr_uncertain_503')throw Object.assign(new Error('upstream 503'),{status:503,code:'service_unavailable'});
+     if(threadId==='thr_uncertain_404_generic')throw Object.assign(new Error('route missing'),{status:404});
+     if(threadId==='thr_uncertain_network')throw new Error('ECONNRESET');
+     if(threadId==='thr_confirmed_404')throw Object.assign(new Error('Thread not found'),{status:404,code:'thread_not_found'});
+     const found=allRecords.get(threadId);
+     if(!found)throw Object.assign(new Error('Thread not found'),{status:404,code:'thread_not_found'});
+     return found;
+   },
+ };
+
+ // Confirm classifyThreadForEgressPrune semantics directly.
+ expect(await classifyThreadForEgressPrune(id=>mockThreads.get({threadId:id}),'thr_reordered')).toBe('exists');
+ expect(await classifyThreadForEgressPrune(id=>mockThreads.get({threadId:id}),'thr_confirmed_404')).toBe('confirmed-deleted');
+ expect(await classifyThreadForEgressPrune(id=>mockThreads.get({threadId:id}),'thr_confirmed_soft')).toBe('confirmed-deleted');
+ expect(await classifyThreadForEgressPrune(id=>mockThreads.get({threadId:id}),'thr_uncertain_503')).toBe('uncertain');
+ expect(await classifyThreadForEgressPrune(id=>mockThreads.get({threadId:id}),'thr_uncertain_404_generic')).toBe('uncertain');
+
+ const result=await reconcileDeletedEgressThreads(e,mockThreads,5);
+ // Prove the multi-page offset scan actually omitted both moving threads.
+ expect(observedListed.has('thr_reordered')).toBe(false);
+ expect(observedListed.has('thr_archived_mid')).toBe(false);
+ // Yet ONLY confirmed-deleted threads were pruned; moving + uncertain threads are all preserved.
+ expect(result).toEqual({removedPins:1,removedUnassigned:1,preservedUncertain:3});
+ const snap=e.snapshot();
+ expect(snap.pins[keyOf('thr_reordered')]).toBeDefined();
+ expect(snap.pins[keyOf('thr_archived_mid')]).toBeDefined();
+ expect(snap.pins[keyOf('thr_uncertain_503')]).toBeDefined();
+ expect(snap.pins[keyOf('thr_uncertain_404_generic')]).toBeDefined();
+ expect(snap.pins[keyOf('thr_uncertain_network')]).toBeDefined();
+ expect(snap.pins[keyOf('thr_confirmed_404')]).toBeUndefined();
+ expect(snap.unassigned[keyOf('thr_confirmed_soft','codex')]).toBeUndefined();
+
+ // If the prefilter list itself throws, pruning falls back safely to per-thread verification without dropping live/uncertain threads.
+ const fallbackResult=await e.pruneConfirmedDeletedThreads(
+   id=>classifyThreadForEgressPrune(tid=>mockThreads.get({threadId:tid}),id),
+   async()=>{throw new Error('list failed');},
+ );
+ expect(fallbackResult).toEqual({removedPins:0,removedUnassigned:0,preservedUncertain:3});
+ expect(e.snapshot().pins[keyOf('thr_reordered')]).toBeDefined();
 });

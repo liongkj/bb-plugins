@@ -56,10 +56,15 @@ const threadRouteKeySchema = z.tuple([
   z.string().min(1),
   z.string().min(1),
 ]);
+export type ThreadDeletionStatus = 'exists' | 'confirmed-deleted' | 'uncertain';
 export interface EgressPruneResult {
   removedPins: number;
   removedUnassigned: number;
+  preservedUncertain: number;
 }
+export type EgressLegacyExportResult =
+  | { ok: true; bytes: number; pins: number; unassigned: number }
+  | { ok: false; reason: string; bytes: number; decisionCount: number };
 export function extractEgressThreadId(sessionKey: string): string | null {
   let parsed: unknown;
   try {
@@ -69,6 +74,48 @@ export function extractEgressThreadId(sessionKey: string): string | null {
   }
   const tuple = threadRouteKeySchema.safeParse(parsed);
   return tuple.success ? tuple.data[2] : null;
+}
+export async function classifyThreadForEgressPrune(
+  getThread: (threadId: string) => Promise<{ deletedAt?: number | null }>,
+  threadId: string,
+): Promise<ThreadDeletionStatus> {
+  try {
+    const thread = await getThread(threadId);
+    if (typeof thread.deletedAt === 'number') return 'confirmed-deleted';
+    if (thread.deletedAt === null || thread.deletedAt === undefined) return 'exists';
+    return 'uncertain';
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      const status = 'status' in error ? (error as { status?: unknown }).status : undefined;
+      const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
+      if (status === 404 && code === 'thread_not_found') return 'confirmed-deleted';
+    }
+    return 'uncertain';
+  }
+}
+export async function reconcileDeletedEgressThreads(
+  egress: Pick<AccountEgress, 'pruneConfirmedDeletedThreads'>,
+  threads: {
+    list: (args: { archived: boolean; includeHidden: boolean; limit: number; offset: number }) => Promise<Array<{ id: string }>>;
+    get: (args: { threadId: string }) => Promise<{ deletedAt?: number | null }>;
+  },
+  pageLimit = 200,
+): Promise<EgressPruneResult> {
+  const prefilterExisting = async (): Promise<ReadonlySet<string>> => {
+    const ids = new Set<string>();
+    for (const archived of [false, true]) {
+      for (let offset = 0; ; offset += pageLimit) {
+        const page = await threads.list({ archived, includeHidden: true, limit: pageLimit, offset });
+        for (const thread of page) ids.add(thread.id);
+        if (page.length < pageLimit) break;
+      }
+    }
+    return ids;
+  };
+  return egress.pruneConfirmedDeletedThreads(
+    (threadId) => classifyThreadForEgressPrune((id) => threads.get({ threadId: id }), threadId),
+    prefilterExisting,
+  );
 }
 const MAX_REGISTRY_BYTES=240*1024; // Reserve space below the SDK's 256 KiB value bound.
 const registryBytes=(state:unknown)=>Buffer.byteLength(JSON.stringify(state),'utf8');
@@ -215,8 +262,42 @@ export class AccountEgress {
     if(ref!==null || registryBytes(toPersist)>=registryBytes(this.db?this.kvMetadata(this.state):this.state) || registryBytes(toPersist)>256*1024)requireRegistrySpace(toPersist);
     await this.kv.set('account-egress-v1',toPersist);this.state=next;
   });}
+  /**
+   * Reverse-migrates the current registry (including SQLite-backed pins and
+   * unassigned decisions) back into legacy KV format for downgrade rollback.
+   * Fails closed without mutating KV if the snapshot exceeds legacy KV bounds.
+   */
+  exportToLegacyKv():Promise<EgressLegacyExportResult>{
+    return this.update(async()=>{
+      const legacy=egressStateSchema.parse({
+        schema:1,
+        profiles:this.state.profiles,
+        bindings:this.state.bindings,
+        pins:this.state.pins,
+        unassigned:this.state.unassigned,
+        assignmentBlocked:false,
+      });
+      const bytes=registryBytes(legacy);
+      const count=decisionCount(legacy);
+      if(bytes>MAX_REGISTRY_BYTES || count>=4096){
+        return {
+          ok:false as const,
+          reason:`Egress registry (${bytes} bytes, ${count} decisions) exceeds legacy KV capacity (${MAX_REGISTRY_BYTES} bytes, 4096 decisions).`,
+          bytes,
+          decisionCount:count,
+        };
+      }
+      await this.kv.set('account-egress-v1',legacy);
+      return {
+        ok:true as const,
+        bytes,
+        pins:Object.keys(legacy.pins).length,
+        unassigned:Object.keys(legacy.unassigned).length,
+      };
+    });
+  }
   pruneThreads(threadIds:readonly string[]):Promise<EgressPruneResult>{
-    if(threadIds.length===0)return Promise.resolve({removedPins:0,removedUnassigned:0});
+    if(threadIds.length===0)return Promise.resolve({removedPins:0,removedUnassigned:0,preservedUncertain:0});
     return this.update(async()=>{
       const targets=new Set(threadIds);
       const removedPinKeys:string[]=[];
@@ -234,7 +315,7 @@ export class AccountEgress {
         else unassigned[key]=accounts;
       }
       if(removedPinKeys.length===0 && removedUnassignedKeys.length===0){
-        return {removedPins:0,removedUnassigned:0};
+        return {removedPins:0,removedUnassigned:0,preservedUncertain:0};
       }
       if(this.db){
         const db=this.db;
@@ -253,10 +334,20 @@ export class AccountEgress {
         this.state=next;
       }
       for(const key of removedPinKeys)this.sessions.delete(key);
-      return {removedPins:removedPinKeys.length,removedUnassigned:removedUnassignedKeys.length};
+      return {removedPins:removedPinKeys.length,removedUnassigned:removedUnassignedKeys.length,preservedUncertain:0};
     });
   }
-  async pruneMissingThreads(existingThreadIds:()=>Promise<ReadonlySet<string>>):Promise<EgressPruneResult>{
+  /**
+   * Prunes only threads positively confirmed as deleted by `verifyThread`.
+   * An optional `prefilterExisting` may skip verification for threads known to
+   * exist, but absence from `prefilterExisting` alone never causes pruning:
+   * every omitted thread is verified individually and all uncertain outcomes
+   * are preserved.
+   */
+  async pruneConfirmedDeletedThreads(
+    verifyThread:(threadId:string)=>Promise<ThreadDeletionStatus>,
+    prefilterExisting?:()=>Promise<ReadonlySet<string>>,
+  ):Promise<EgressPruneResult>{
     const referenced=new Set<string>();
     for(const key of Object.keys(this.state.pins)){
       const tid=extractEgressThreadId(key);
@@ -266,10 +357,24 @@ export class AccountEgress {
       const tid=extractEgressThreadId(key);
       if(tid!==null)referenced.add(tid);
     }
-    if(referenced.size===0)return {removedPins:0,removedUnassigned:0};
-    const existing=await existingThreadIds();
-    const missing=[...referenced].filter(tid=>!existing.has(tid));
-    return this.pruneThreads(missing);
+    if(referenced.size===0)return {removedPins:0,removedUnassigned:0,preservedUncertain:0};
+    let knownExisting:ReadonlySet<string>=new Set();
+    if(prefilterExisting){
+      try{knownExisting=await prefilterExisting();}
+      catch{knownExisting=new Set();}
+    }
+    const confirmedDeleted:string[]=[];
+    let preservedUncertain=0;
+    for(const tid of referenced){
+      if(knownExisting.has(tid))continue;
+      let status:ThreadDeletionStatus='uncertain';
+      try{status=await verifyThread(tid);}
+      catch{status='uncertain';}
+      if(status==='confirmed-deleted')confirmedDeleted.push(tid);
+      else if(status==='uncertain')preservedUncertain++;
+    }
+    const pruned=await this.pruneThreads(confirmedDeleted);
+    return {removedPins:pruned.removedPins,removedUnassigned:pruned.removedUnassigned,preservedUncertain};
   }
   async acquire(accountId:string,sessionKey?:string|null):Promise<AccountRoute>{
     const old=sessionKey?this.sessions.get(sessionKey):undefined;

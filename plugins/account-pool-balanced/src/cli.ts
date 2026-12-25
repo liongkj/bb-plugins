@@ -2,7 +2,7 @@ import type {PoolMaintenance} from './maintenance.js';
 import {z} from 'zod';
 import type {CursorStream} from './network-flights.js';
 import {guardProbeSchema,type GuardProbeInput, type runGuardProbe} from './guard-server.js';
-import type { AccountEgress, EgressPruneResult } from "./account-egress.js";
+import type { AccountEgress } from "./account-egress.js";
 import type { BbPluginApi, PluginCliResult } from "@get-bb/plugin-sdk";
 import { setTimeout as wait } from "node:timers/promises";
 import {
@@ -51,7 +51,6 @@ const HELP = [
   "  bb pool egress configure <profile-json>",
   "  bb pool egress bind <account-id> <profile-id> <version>",
   "  bb pool egress unbind <account-id>",
-  "  bb pool egress prune [--json]",
   "  bb pool account add --provider claude --import [--label <text>] [--priority <n>]",
   "  bb pool account add --provider codex --import [--label <text>] [--priority <n>]",
   "  bb pool account add --provider claude --login",
@@ -378,14 +377,13 @@ export function registerPoolCli(
   guardProbe?:(input:GuardProbeInput)=>ReturnType<typeof runGuardProbe>,
   streamProbe?:(threadId:string,requestId?:string)=>{streams:CursorStream[];interrupted?:boolean},
   maintenance?: Pick<PoolMaintenance,'status'|'acquire'|'release'> & {interrupt:(owner:string)=>Promise<ReturnType<PoolMaintenance['status']>>},
-  pruneEgress?: () => Promise<EgressPruneResult>,
 ): void {
   bb.cli.register({
     name: "pool",
     summary:
       "Manage Claude, Codex, and Grok accounts and inspect the Account Pooler hub",
     commands: [
-      {name:"egress",summary:"Manage server-owned account egress profiles",usage:"bb pool egress <status|configure|bind|unbind|prune>"},
+      {name:"egress",summary:"Manage server-owned account egress profiles",usage:"bb pool egress <status|configure|bind|unbind>"},
       {
         name: "account-add",
         summary:
@@ -507,11 +505,6 @@ export function registerPoolCli(
         if(argv[0]==='egress'){
           if(!egress)throw Error('Egress management unavailable.');
           if(argv[1]==='status'&&argv.length===3&&argv[2]==='--json')return {exitCode:0,stdout:JSON.stringify(egress.snapshot(),null,2)+'\n'};
-          if(argv[1]==='prune'&&(argv.length===2||(argv.length===3&&argv[2]==='--json'))){
-            if(!pruneEgress)throw Error('Egress pruning unavailable.');
-            const result=await pruneEgress();
-            return {exitCode:0,stdout:argv[2]==='--json'?json(result):`Pruned ${result.removedPins} pin(s) and ${result.removedUnassigned} unassigned egress record(s).\n`};
-          }
           if(argv[1]==='configure'&&argv.length===3)await egress.configure(JSON.parse(argv[2]!));
           else if(argv[1]==='bind'&&argv.length===5)await egress.bind(argv[2]!,{id:argv[3]!,version:Number(argv[4])});
           else if(argv[1]==='unbind'&&argv.length===3)await egress.bind(argv[2]!,null);
