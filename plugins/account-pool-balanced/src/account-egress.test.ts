@@ -1,12 +1,20 @@
 import http from 'node:http';
+import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
-import {AccountEgress,EgressUnavailable,egressProfileSchema} from './account-egress.js';
+import {AccountEgress,EgressUnavailable,egressProfileSchema,extractEgressThreadId} from './account-egress.js';
 import type {PoolKvStorage} from './core-storage.js';
+import {QUOTA_MIGRATIONS} from './store.js';
 import {createFakePluginHost} from '@get-bb/plugin-sdk/testing';
 const a='11111111-1111-4111-8111-111111111111',b='22222222-2222-4222-8222-222222222222';
 const profile={id:'node-one',version:1,label:'Test exit',node:'node-one',hostIds:['host-one'],transport:'ssh-connect' as const,endpoint:'http://127.0.0.1:19081',dns:'remote' as const,ipv4:true as const,ipv6:false as const,failure:'closed' as const,expectedExit:['192.0.2.1'],assurance:'proxy-enforced' as const};
 function storage():PoolKvStorage{
  const m=new Map<string,unknown>();return {get:async k=>structuredClone(m.get(k)),set:async(k,v)=>{m.set(k,structuredClone(v));},delete:async k=>{m.delete(k);},list:async()=>[...m.keys()]};
+}
+function createTestDb():Database.Database{
+ const db=new Database(':memory:');
+ for(const sql of QUOTA_MIGRATIONS)db.exec(sql);
+ cleanup.push(async()=>{db.close();});
+ return db;
 }
 const cleanup:Array<()=>Promise<unknown>>=[];
 afterEach(async()=>{vi.restoreAllMocks();vi.unstubAllGlobals();vi.unstubAllEnvs();for(const close of cleanup.splice(0).reverse())await close();});
@@ -113,4 +121,69 @@ it('revalidates the server host for warm sessions and refuses IPv6 before dispat
  host='host-two';await expect(e.acquire(a,'session')).rejects.toBeInstanceOf(EgressUnavailable);
  await expect(route.fetch(false)!('https://model.example/')).rejects.toBeInstanceOf(EgressUnavailable);
  expect(outgoing).not.toHaveBeenCalled();
+});
+it('migrates legacy blocked KV egress state into SQLite and scales past the 240 KiB KV cap',async()=>{
+ const host=createFakePluginHost({pluginId:'account-pool-balanced'}),kv=host.bb.storage.kv;
+ cleanup.push(()=>host.harness.lifecycle.dispose());
+ const db=createTestDb();
+ const legacyUnassigned=Object.fromEntries(Array.from({length:1700},(_,i)=>[JSON.stringify(['host-one','proj_1',`thr_old_${i}`,'codex']),[b]]));
+ const legacyPinKey=JSON.stringify(['host-one','proj_1','thr_live_pin','claude']);
+ await kv.set('account-egress-v1',{
+   schema:1,
+   profiles:[profile],
+   bindings:{[a]:{id:profile.id,version:1}},
+   pins:{[legacyPinKey]:{accountId:a,ref:{id:profile.id,version:1}}},
+   unassigned:legacyUnassigned,
+   assignmentBlocked:true,
+ });
+ const e=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>e.close());
+ await e.initialize();
+ expect(e.snapshot().assignmentBlocked).toBe(false);
+ expect(Buffer.byteLength(JSON.stringify(await kv.get('account-egress-v1')))).toBeLessThan(2048);
+ expect((await e.acquire(a,legacyPinKey)).assigned).toBe(true);
+ expect((await e.acquire(b,JSON.stringify(['host-one','proj_1','thr_old_0','codex']))).assigned).toBe(false);
+ // New proxied threads succeed past 240 KiB without ever blocking.
+ for(let i=0;i<200;i++){
+   const k=JSON.stringify(['host-one','proj_1',`thr_new_${i}_${'x'.repeat(1200)}`,'claude']);
+   expect((await e.acquire(a,k)).assigned).toBe(true);
+ }
+ expect(Buffer.byteLength(JSON.stringify(await kv.get('account-egress-v1')))).toBeLessThan(2048);
+ // Switch pinned account persists in SQLite across restart.
+ await e.bind(b,{id:profile.id,version:1});
+ await e.switchPinnedAccount(legacyPinKey,a,b);
+ const restarted=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>restarted.close());
+ await restarted.initialize();
+ expect(restarted.pinnedAccount(legacyPinKey)).toBe(b);
+ expect((await restarted.acquire(b,legacyPinKey)).assigned).toBe(true);
+});
+it('prunes deleted thread keys from SQLite and KV while preserving live and non-thread keys',async()=>{
+ expect(extractEgressThreadId(JSON.stringify(['host-one','proj_1','thr_abc','claude']))).toBe('thr_abc');
+ expect(extractEgressThreadId(JSON.stringify(['host-one',null,'thr_root','codex']))).toBe('thr_root');
+ expect(extractEgressThreadId(JSON.stringify(['claude','host-one','session:123']))).toBeNull();
+ expect(extractEgressThreadId('plain-key')).toBeNull();
+
+ const kv=storage(),db=createTestDb();
+ const e=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>e.close());
+ await e.initialize();
+ await e.configure(profile);await e.bind(a,{id:profile.id,version:1});
+ const livePin=JSON.stringify(['host-one','proj_1','thr_live','claude']);
+ const deadPin=JSON.stringify(['host-one','proj_1','thr_dead','claude']);
+ const deadUnass=JSON.stringify(['host-one','proj_1','thr_dead2','codex']);
+ const nonThread=JSON.stringify(['codex','host-one','session:external']);
+ await e.acquire(a,livePin);
+ await e.acquire(a,deadPin);
+ await e.acquire(b,deadUnass);
+ await e.acquire(b,nonThread);
+
+ const pruned=await e.pruneMissingThreads(async()=>new Set(['thr_live']));
+ expect(pruned).toEqual({removedPins:1,removedUnassigned:1});
+ expect(e.snapshot().pins[livePin]).toBeDefined();
+ expect(e.snapshot().pins[deadPin]).toBeUndefined();
+ expect(e.snapshot().unassigned[deadUnass]).toBeUndefined();
+ expect(e.snapshot().unassigned[nonThread]).toEqual([b]);
+
+ const restarted=new AccountEgress(kv,async()=>'host-one',async()=>true,undefined,db);cleanup.push(()=>restarted.close());
+ await restarted.initialize();
+ expect(Object.keys(restarted.snapshot().pins)).toEqual([livePin]);
+ expect(Object.keys(restarted.snapshot().unassigned)).toEqual([nonThread]);
 });

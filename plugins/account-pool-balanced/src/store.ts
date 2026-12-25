@@ -1094,4 +1094,15 @@ export const QUOTA_MIGRATIONS = [
   `ALTER TABLE account_quota ADD COLUMN codex_usage_evidence_json TEXT`,
   `ALTER TABLE account_quota ADD COLUMN zai_usage_evidence_json TEXT`,
   `ALTER TABLE account_quota ADD COLUMN provider_budget_evidence_json TEXT`,
+  `CREATE TABLE egress_pins (
+    session_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    profile_version INTEGER NOT NULL
+  );
+  CREATE TABLE egress_unassigned (
+    session_key TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY (session_key, account_id)
+  )`,
 ];

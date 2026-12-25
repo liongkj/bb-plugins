@@ -188,9 +188,41 @@ export function createAccountPoolPlugin(
     const journal=new RequestJournal(path.join(bb.server.experimental_dataDir,'plugins',bb.pluginId,'request-metadata','recent.json'),now);
     await journal.initialize();
     bb.onDispose(()=>journal.close());
-    const egress=new AccountEgress(bb.storage.kv,async()=>{const id=(await bb.sdk.system.config()).primaryHostId;if(!id)throw Error("Pool server machine unknown");return id;},async id=>{const account=await accounts.get(id);return account?.provider==='claude'||account?.provider==='codex';},new ProxySecrets(path.join(secretDir,'account-proxies')));
+    const egress=new AccountEgress(bb.storage.kv,async()=>{const id=(await bb.sdk.system.config()).primaryHostId;if(!id)throw Error("Pool server machine unknown");return id;},async id=>{const account=await accounts.get(id);return account?.provider==='claude'||account?.provider==='codex';},new ProxySecrets(path.join(secretDir,'account-proxies')),db);
     await egress.initialize();
     bb.onDispose(()=>egress.close());
+    const listExistingThreadIds=async():Promise<ReadonlySet<string>>=>{
+      const ids=new Set<string>();
+      const pageLimit=200;
+      for(const archived of [false,true]){
+        for(let offset=0;;offset+=pageLimit){
+          const page=await bb.sdk.threads.list({archived,includeHidden:true,limit:pageLimit,offset});
+          for(const thread of page)ids.add(thread.id);
+          if(page.length<pageLimit)break;
+        }
+      }
+      return ids;
+    };
+    const pruneDeletedEgressThreads=async()=>{
+      const result=await egress.pruneMissingThreads(listExistingThreadIds);
+      if(result.removedPins>0||result.removedUnassigned>0){
+        bb.log.info(`Pruned deleted threads from account egress registry: ${result.removedPins} pin(s), ${result.removedUnassigned} unassigned.`);
+      }
+      return result;
+    };
+    bb.events.on("thread.deleted",async ({thread})=>{
+      try{
+        await egress.pruneThreads([thread.id]);
+      }catch(error){
+        bb.log.warn(`Account egress prune on thread.deleted failed: ${error instanceof Error?error.message:String(error)}`);
+      }
+    });
+    bb.background.schedule("egress-prune","17 4 * * *",async()=>{
+      await pruneDeletedEgressThreads();
+    });
+    void pruneDeletedEgressThreads().catch(error=>{
+      bb.log.debug(`Account egress startup prune skipped: ${error instanceof Error?error.message:String(error)}`);
+    });
     const transport =
       options.fetch === undefined ? createUpstreamTransport() : null;
     const upstreamFetch = options.fetch ?? transport?.fetch;
@@ -430,7 +462,7 @@ export function createAccountPoolPlugin(
         return { opened: true };
       }, agyLogin, egress,grokLogin,()=>nativeSessions.accounts(),(accountId,projects,revision)=>nativeSessions.setProjects(accountId,projects,revision),(executorId,revision)=>nativeSessions.prefer(executorId,revision),maintenanceApi,update),
     );
-    registerPoolCli(bb, operations, login, codexLogin, config, externalClients,browser,nativeSessions,egress,grokLogin,input=>runGuardProbe(guardAccess,input),(threadId,requestId)=>hub.cursorStreamProbe(threadId,requestId),maintenanceApi);
+    registerPoolCli(bb, operations, login, codexLogin, config, externalClients,browser,nativeSessions,egress,grokLogin,input=>runGuardProbe(guardAccess,input),(threadId,requestId)=>hub.cursorStreamProbe(threadId,requestId),maintenanceApi,pruneDeletedEgressThreads);
     registerUsageSource(bb, hub);
     const proxiedHealth = async (provider: PoolProvider, context: {hostId: string; projectId?: string | null}) => {
       const readiness = await operations.providerReadiness(provider, context.projectId ?? null);
