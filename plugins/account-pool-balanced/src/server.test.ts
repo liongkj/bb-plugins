@@ -27,6 +27,7 @@ import type {
   ImportedClaudeCredentials,
   ImportedCodexCredentials,
 } from "./credentials.js";
+import { egressStateSchema } from "./account-egress.js";
 import { AccountStore, HubTokenStore, QuotaStore } from "./store.js";
 import { codexQuotaFromUsage } from './codex-adapter.js';
 import {
@@ -9004,6 +9005,41 @@ describe('server-owned account egress dispatch',()=>{
     const response=await fixture.host.harness.behavior.fetchHttp('POST','/v1/messages',{headers:authHeaders(fixture.key),body:JSON.stringify({model:'claude-any-supported-model',messages:[]})});
     expect(response.status).toBe(503);expect(response.headers.get('x-bb-pool-error')).toBe('POOL_EGRESS_UNAVAILABLE');
     await response.text();expect(routed).toHaveBeenCalledOnce();expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('prunes only the confirmed deleted thread on thread.deleted while keeping active, hidden, and archived pins and compact KV', async () => {
+    const direct = vi.fn(async () => Response.json({ id: 'direct-ok' }));
+    const fixture = await createFixture({ upstreamUrl: 'https://model.example', options: { fetch: direct } });
+    const { behavior, sdk } = fixture.host.harness;
+    sdk.stub('system.config', async () => ({ primaryHostId: 'host-one' }));
+    await behavior.callRpc('egress.configure', routeProfile);
+    await behavior.callRpc('egress.bind', { accountId: fixture.account.id, ref: { id: 'exit-one', version: 1 } });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ id: 'routed-ok' }));
+
+    const keyActive = await resolveToken(fixture.host, 'host-one', 'thr_active');
+    const keyHidden = await resolveToken(fixture.host, 'host-one', 'thr_hidden');
+    const keyArchived = await resolveToken(fixture.host, 'host-one', 'thr_archived');
+    const keyDeleted = await resolveToken(fixture.host, 'host-one', 'thr_deleted');
+    for (const token of [keyActive, keyHidden, keyArchived, keyDeleted]) {
+      const res = await behavior.fetchHttp('POST', '/v1/messages', {
+        headers: authHeaders(token),
+        body: JSON.stringify({ model: 'claude-opus-5-5', messages: [] }),
+      });
+      expect(res.status).toBe(200);
+      await res.text();
+    }
+
+    const kvRaw = await fixture.host.bb.storage.kv.get<{ pins: Record<string, unknown>; unassigned: Record<string, unknown> }>('account-egress-v1');
+    expect(kvRaw?.pins).toEqual({});
+    expect(kvRaw?.unassigned).toEqual({});
+
+    // Confirmed deletion cleanup is scoped strictly to the deleted thread.
+    await behavior.emitThreadEvent('thread.deleted', { thread: { id: 'thr_deleted' } as never });
+    const afterEvent = egressStateSchema.parse(await behavior.callRpc('egress.status', null));
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_deleted'))).toBe(false);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_active'))).toBe(true);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_hidden'))).toBe(true);
+    expect(Object.keys(afterEvent.pins).some(k => k.includes('thr_archived'))).toBe(true);
   });
 });
 
