@@ -374,3 +374,56 @@ it('does not invent a retry time for an unknown reset or a disallowed backup', a
   expect(response.headers.get('x-bb-pool-reset-at')).toBeNull();
   expect(f.sends).toEqual([]);
 });
+
+// Production regression: a pinned account at 81% with a 20% reserve is
+// intentionally ineligible; the eligible same-route account must take over
+// before any provider request, without spending or relaxing that reserve.
+it.each(['claude', 'codex'] as const)('hands off an account at its local reserve to the same-route %s backup', async provider => {
+  const f = await fixture(provider);
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  await f.accounts.setPolicy(f.a.id, { enabled: true, fiveHourKeep: 20, weeklyKeep: 0, reserveDrainHours: 48, schedule: null });
+  f.quotas.put({ ...f.quotas.get(f.a.id), fiveHourUtilization: 0.81, fiveHourResetAt: 2000000000000 });
+  expect((await f.request()).status).toBe(200);
+  expect(f.sends.map(s => s.key)).toEqual(['fixture-b']);
+  expect(f.versions).toEqual([1]);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.b.id);
+  expect(f.quotas.get(f.a.id).fiveHourUtilization).toBe(0.81);
+  await f.restart();
+  f.advance();
+  expect((await f.request()).status).toBe(200);
+  expect(f.sends.map(s => s.key)).toEqual(['fixture-b', 'fixture-b']);
+});
+
+it.each(['different-route', 'destination-project', 'destination-reserve'] as const)('returns a quota threshold without dispatch when a local reserve has no usable backup (%s)', async reason => {
+  const f = await fixture();
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: reason === 'different-route' ? 2 : 1 });
+  await f.accounts.setPolicy(f.a.id, { enabled: true, fiveHourKeep: 20, weeklyKeep: 0, reserveDrainHours: 48, schedule: null });
+  f.quotas.put({ ...f.quotas.get(f.a.id), fiveHourUtilization: 0.81, fiveHourResetAt: 2000000000000 });
+  if (reason === 'destination-project') await f.accounts.setProjects(f.b.id, { onlySelected: true, rules: [{ projectId: 'other-project', role: 'inherit' }] });
+  if (reason === 'destination-reserve') {
+    await f.accounts.setPolicy(f.b.id, { enabled: true, fiveHourKeep: 20, weeklyKeep: 0, reserveDrainHours: 48, schedule: null });
+    f.quotas.put({ ...f.quotas.get(f.b.id), fiveHourUtilization: 0.81, fiveHourResetAt: 2000000000000 });
+  }
+  const response = await f.request();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-bb-pool-error')).toBe('POOL_QUOTA_THRESHOLD');
+  expect(response.headers.get('x-should-retry')).toBe('false');
+  expect(response.headers.get('x-bb-pool-reset-at')).toBe('2000000000');
+  expect(f.sends).toEqual([]);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});
+
+it('does not use the reserve as permission to hand off a thread whose source project is no longer authorized', async () => {
+  const f = await fixture();
+  await f.seedAssigned();
+  await f.egress().bind(f.b.id, { id: profile.id, version: 1 });
+  await f.accounts.setPolicy(f.a.id, { enabled: true, fiveHourKeep: 20, weeklyKeep: 0, reserveDrainHours: 48, schedule: null });
+  f.quotas.put({ ...f.quotas.get(f.a.id), fiveHourUtilization: 0.81, fiveHourResetAt: 2000000000000 });
+  await f.accounts.setProjects(f.a.id, { onlySelected: true, rules: [{ projectId: 'other-project', role: 'inherit' }] });
+  const response = await f.request();
+  expect(response.status).toBe(503);
+  expect(f.sends).toEqual([]);
+  expect(f.egress().pinnedAccount(f.sessionKey)).toBe(f.a.id);
+});

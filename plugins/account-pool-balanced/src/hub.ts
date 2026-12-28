@@ -940,8 +940,10 @@ export class AccountPoolHub {
         }
       }
       signal.throwIfAborted();
-      if (pinnedRouteAccountId !== null && routeSessionKey !== null && this.options.pinRoutes &&
-          isQuotaExhausted(this.options.quotas.get(pinnedRouteAccountId), family, 1, this.options.now())) {
+      const pinnedAccount = accounts.find(account => account.id === pinnedRouteAccountId);
+      if (pinnedRouteAccountId !== null && routeSessionKey !== null && this.options.pinRoutes && pinnedAccount &&
+          isQuotaExhausted(this.options.quotas.get(pinnedRouteAccountId), family,
+            policyThresholds(pinnedAccount, this.options.getSettings().switchThreshold), this.options.now())) {
         const scoped = this.pinnedAccounts(accounts, routeSessionKey, pinnedRouteAccountId);
         const response = this.noEligibleResponse(scoped, family, adapter, projectId, request, purpose);
         // Hand the wait to BB Provider Retry instead of looping in the client.
@@ -1224,10 +1226,14 @@ export class AccountPoolHub {
       if (!source || !routeSessionKey || !routes || (provider !== "claude" && provider !== "codex"))
         throw new EgressUnavailable();
 
-      // A disabled account may relinquish its pin before dispatch. Only proven
-      // exhaustion permits another attempt after dispatch, never a proxy failure.
-      const exhausted = isQuotaExhausted(this.options.quotas.get(source.id), family, 1, now);
-      if (!exhausted && (source.enabled || attempted.has(source.id))) throw new EgressUnavailable();
+      // Before dispatch, honor the same reserve threshold as ordinary selection:
+      // an account can relinquish its pin without spending the reserved quota.
+      // After dispatch only confirmed provider exhaustion may re-enter selection.
+      const sourceQuota = this.options.quotas.get(source.id);
+      const exhausted = isQuotaExhausted(sourceQuota, family, 1, now);
+      const reserveReached = attempted.size === 0 &&
+        isQuotaExhausted(sourceQuota, family, policyThresholds(source, threshold), now);
+      if (!exhausted && !reserveReached && (source.enabled || attempted.has(source.id))) throw new EgressUnavailable();
 
       // Check the original project's access, purpose, schedule, cap and auth.
       // The enabled copy is only for this policy check, never for dispatch.
@@ -1236,8 +1242,8 @@ export class AccountPoolHub {
       if (!allowed.length) throw new EgressUnavailable();
       unattempted = unattempted.filter(({ account }) => routes.sharesPinnedRoute(routeSessionKey, account.id));
       if (!unattempted.length) {
-        // Report confirmed exhaustion only after all other policy gates pass.
-        if (source.enabled && exhausted) return null;
+        // Report the quota or reserve boundary only after the other policy gates pass.
+        if (source.enabled && (exhausted || reserveReached)) return null;
         throw new EgressUnavailable();
       }
     }
