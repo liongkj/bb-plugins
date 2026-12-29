@@ -65,6 +65,28 @@ share a 30s deadline, followed by bounded process-stop/release cleanup.
 The server binds catalog leases to kind=catalog; that credential or lease cannot
 be upgraded into task admission. Ambiguous/missing host configuration refuses.
 
+### ACP launcher
+
+Register a custom BB ACP provider with ID `agy` so it receives the Pooler environment.
+Its command runs Node.js 22 or later with `scripts/agy-pool-acp.mjs` and the absolute
+path to a private JSON profile. Set `executorId` to the registered executor,
+`agy` to the absolute path of Google's CLI, and `catalogTokenFile` to the
+absolute path of a separate project-bound Pooler client credential authorized
+in `catalogCallerIds`. Keep the profile and credential files mode 0600. The
+launcher uses the scoped thread credential for task calls and keeps it out of
+the agent process. Google sign-in remains in the official CLI.
+
+For a trusted local forwarding socket, set `socket` to its absolute path in
+the private profile. Forward to the BB server's loopback HTTP listener. For
+example, on macOS use an authenticated SSH Unix socket forward with a local
+socket in a mode 0700 directory. Without a socket, the contributed admission
+URL must use HTTPS and reach the BB plugin route directly.
+
+The launcher acquires a slot before forwarding each ACP request, renews it
+during work, then releases it before returning the response. It leaves the
+official CLI process open between requests. Admission failures stop that
+process. A discovery client can read the model catalog and cannot submit prompts.
+
 Enable a validated executor by configuring that complete record with enabled=true.
 After host setup and live acceptance, `bb pool native mode managed` activates the
 new provider environment and disables the legacy AGY OAuth/model-proxy paths and
