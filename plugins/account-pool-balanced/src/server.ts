@@ -164,6 +164,8 @@ export function createAccountPoolPlugin(
       await bb.sdk.plugins.callRpc({pluginId:'oxi-op',method:'runPreparedTask',input:{requestId},
         outputSchema:z.object({completed:z.literal(true)}).strict(),signal});
     });
+    const browserHost=bb.hosts.experimental_client({contract:browserHostContract});
+    nativeSessions.probe=query=>browserHost.call('nativeInvocation',query,{hostId:query.hostId,timeoutMs:1200});
     nativeSessions.admissionCheck=()=>{if(maintenance.status().lease)throw new NativeSessionError(503,'POOL_MAINTENANCE');};
     await nativeSessions.initialize();
     registerNativeUnlockRpc(bb,nativeSessions);
@@ -379,7 +381,6 @@ export function createAccountPoolPlugin(
         "Add and enable a Claude, Codex, or Grok account with `bb pool account add`.",
       );
     }
-    const browserHost=bb.hosts.experimental_client({contract:browserHostContract});
     const browser=createBrowserRouter({
       getHostId:()=>config.get().browserHostId,
       listHosts:()=>bb.sdk.hosts.list(),accounts:()=>operations.list(),

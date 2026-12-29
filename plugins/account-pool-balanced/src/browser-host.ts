@@ -1,3 +1,4 @@
+import { nativeInvocation } from './native-invocation.js';
 import {defineRpcContract} from '@get-bb/plugin-sdk';
 import {z} from 'zod';
 import {access} from 'node:fs/promises';
@@ -15,6 +16,7 @@ const openInput=z.object({accounts:accountsSchema,accountId:z.string().uuid(),ur
 const listInput=z.object({accounts:accountsSchema}).strict();
 const rowSchema=z.object({accountId:z.string(),provider:z.string(),label:z.string(),email:z.string().nullable(),profileName:z.string(),profileDirectory:z.string(),profileDir:z.string(),exists:z.boolean(),updatedAt:z.number().nullable()}).strict();
 export const browserHostContract=defineRpcContract({
+ nativeInvocation,
  grokHome:{input:z.object({}).strict(),output:z.object({path:z.string().min(1).max(4096)}).strict()},
  open:{input:openInput,output:z.object({opened:z.literal(true)}).strict()},
  list:{input:listInput,output:z.array(rowSchema).max(256)},

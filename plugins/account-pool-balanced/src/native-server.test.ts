@@ -117,3 +117,38 @@ it('maintenance denies native acquire and poll while allowing confirmed cleanup'
     expect(JSON.parse((await host.harness.behavior.runCli(['native','status','--json'])).stdout).leases).toHaveLength(0);
   }finally{await host.harness.lifecycle.dispose();}
 });
+
+it('routes supervision checks to the registered BB host and consumes its receipt after expiry',async()=>{
+  let now=1900000000000;
+  const invocationId=randomUUID();
+  const owner={pid:4321,pgid:4321,boot:randomUUID(),start:'1234'};
+  const probes:unknown[]=[];
+  const host=createFakePluginHost({
+    pluginId:'account-pool',sdk:{hosts:{list:async()=>[{id:'host-one',name:'One'}]}},
+    experimental_callHostRpc:async ({hostId,method,input})=>{
+      const query=input as {invocationId:string};
+      probes.push({hostId,method,...query});
+      return {...query,owner,phase:now===1900000000000?'running':'reaped'};
+    },
+  });
+  try {
+    await createAccountPoolPlugin({now:()=>now})(host.bb);
+    const {behavior}=host.harness;
+    const executor={id:'family',accountId:'sub',hostId:'host-one',callerIds:['host-one'],projectIds:['project-one'],enabled:true};
+    expect((await behavior.runCli(['native','configure',JSON.stringify(executor)])).exitCode).toBe(0);
+    expect((await behavior.runCli(['native','mode','managed'])).exitCode).toBe(0);
+    const env=await behavior.resolveProviderEnv('acp-agy',{hostId:'host-one',projectId:'project-one',threadId:'thread-one'});
+    const token=env.find(e=>e.name==='OXI_AGY_NATIVE_TOKEN')!.value;
+    const acquire=(extra:object)=>behavior.fetchHttp('POST','/native/agy',{
+      headers:{authorization:'Bearer '+token},
+      body:JSON.stringify({action:'acquire',sessionId:randomUUID(),executorId:'family',...extra}),
+    });
+    const first=await (await acquire({invocationId})).json();
+    expect(first).toMatchObject({supervised:true,state:'active'});
+    now+=31000;
+    expect(await (await acquire({})).json()).toMatchObject({state:'active'});
+    expect(probes).toHaveLength(2);
+    for(const probe of probes)expect(probe).toMatchObject({method:'nativeInvocation',hostId:'host-one',
+      executorId:'family',leaseId:first.leaseId,invocationId,accountId:'sub',kind:'task'});
+  } finally {await host.harness.lifecycle.dispose();}
+});
