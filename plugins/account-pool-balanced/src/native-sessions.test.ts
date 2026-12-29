@@ -154,12 +154,12 @@ describe('official native session admission',()=>{
   it('expiry quarantines active capacity instead of starting a competing process',async()=>{
     const {sessions,clock}=await fixture();const first=await sessions.request(caller,acquire());
     clock(1001+NATIVE_LEASE_MS);
-    const second=await sessions.request(caller,acquire());expect(second.state).toBe('queued');
+    await expect(sessions.request(caller,acquire())).rejects.toThrow('native-lane-quarantined');
     await expect(sessions.request(caller,poll(first.leaseId!))).rejects.toThrow('native-stop-unconfirmed');
     expect((await sessions.snapshot()).leases[0].state).toBe('uncertain');
     await expect(sessions.request(caller,{action:'release',leaseId:first.leaseId!,completed:true})).rejects.toThrow('native-stop-unconfirmed');
     await sessions.request(caller,release(first.leaseId!));
-    expect((await sessions.request(caller,poll(second.leaseId!))).state).toBe('active');
+    expect((await sessions.request(caller,acquire())).state).toBe('active');
   });
   it('restart conservatively quarantines live leases; operator attestation requires uncertain',async()=>{
     const {sessions,kv}=await fixture();const first=await sessions.request(caller,acquire());

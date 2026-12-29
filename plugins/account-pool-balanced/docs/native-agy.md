@@ -96,12 +96,89 @@ is never forwarded; cancellation never replays it. Headless holds its lease unti
 the owned process group has stopped. The wrapper must stop on failed/changed
 admission and never choose another account or native executable.
 
-Expiry or a plugin restart quarantines ACTIVE leases; it never proves process
-termination. Queued leases expire normally. A disconnected active process keeps
-its slot unavailable until the same caller confirms termination. If the wrapper
-has died, an operator must first establish actual process cleanup, then use
-`bb pool native attest-stopped <lease-id> --confirmed`. An expired active lease
-cannot be freed by completed=true. There is no automatic uncertain-slot reset.
+## Supervised ACP recovery
+
+A wrapper that calls release in a finally block cannot recover from SIGKILL.
+A supervisor that only sends release on exit also loses the acknowledgement
+during a server disconnect. The supervised ACP path therefore combines one
+detached parent with one local receipt, checked on demand. No background
+poller, process-name search or host-wide cleanup is needed.
+
+1. The launcher starts a detached supervisor without OXI environment variables.
+   The supervisor creates a separate process group whose leader waits on a
+   private pipe. Before each acquisition it atomically records a random
+   invocation ID, session UUID, executor, kind, PID, PGID, OS start identity
+   and boot UUID under `~/.local/state/oxi-agy/` (0700 directory, 0600 files).
+   The same local OS user, trusted scripts, private profile and BB host
+   runtime are the trust boundary. Keep the journal outside project mounts.
+2. The authenticated acquire adds only the random `invocationId`. The server
+   selects the executor through normal policy, asks that enrolled host to
+   verify the live registration and persists it with the lease before granting
+   work. Only an active supervised grant lets the leader exec the configured
+   CLI in place. Warm ACP requests obtain fresh session IDs and leases.
+   Prepared runtime and keyring-unlock grants cannot use this launcher.
+3. On wrapper loss the supervisor never signals an active child. After its
+   own child exits, the parent replaces the running record with a reaped
+   receipt. Closing an unstarted gate cannot start AGY. A completed ACP reply
+   still releases a healthy lease without destroying the warm client.
+4. Expiry and server restart quarantine active leases. The next authorized
+   acquire or queued poll on that subscription triggers a bounded host RPC.
+   Recovery requires the matching receipt on the same boot, and explicit
+   ESRCH from **both** the registered PID and its process group. A fresh
+   challenge binds the RPC reply to the host, lease, session, executor,
+   account, kind and invocation. The server compares the persisted identity
+   and checks the same uncertain lease again under the FIFO lock. Concurrent
+   requests can retire it once. The server records `reconciled` and performs
+   normal admission. It never replays the interrupted prompt.
+5. If verification fails, the lane stays quarantined. New acquisitions and
+   queued polls return HTTP 409 `native-lane-quarantined`. The wrapper returns
+   an ACP error for the current request. A new attempt after reconnect can
+   recheck the receipt. No task credential is needed by the host probe, and
+   the catalog credential still authorizes discovery only.
+
+A host restart, dead wrapper, missing files, unknown inventory, stale proof,
+different boot, reused PID, surviving group member or lost supervisor cannot
+prove termination. In particular if both the supervisor and agent die without
+a receipt, manual verification is required. This mechanism assumes the official
+agent stays in the owned group. It cannot certify independently daemonized work
+outside it. No native headless or legacy lease is upgraded by inference.
+
+## Operator handoff
+
+Check `bb pool native status --json`. For `awaiting-host-exit-proof`, reconnect
+the registered host and check its host plugin, launcher and private journal.
+Leave surviving work alone. One normal authorized request after rejoin triggers
+verification. For `owner-or-operator-confirmation`, let the existing owner
+finish. If recovery is impossible, establish termination of the exact invocation
+and its descendants on the executor before using the separately authorized
+`bb pool native attest-stopped <lease-id> --confirmed`. Never use this command
+based on age or absence from a process list. Normal clean shutdown removes the
+acknowledged journal. Crash receipts may remain for review. Never delete a record
+for a running, queued or uncertain invocation.
+
+For an approved rollout, drain native work first. Update the server and BB host
+artifact together, then stage these three sibling files as one versioned unit
+on the executor and switch the existing ACP command atomically.
+
+- `scripts/agy-pool-acp.mjs` (the launcher entry point)
+- `scripts/agy-supervisor.mjs`
+- `scripts/agy-invocation.mjs`
+
+Use an absolute Node executable with `process.execve` support (tested with
+Node 22.23 and 24.22 on Linux) and the existing absolute private profile path.
+The profile names the executor with `executorId`, the absolute official CLI
+path with `agy` and the separate private `catalogTokenFile`. Preserve the
+trusted local forwarding `socket` if configured, otherwise use the contributed
+HTTPS endpoint. Preserve private file permissions and the existing `acp-agy`
+provider registration. Do not copy credentials into the checkout.
+
+The server still accepts legacy clients without automatic recovery. The new
+launcher refuses unverified grants. Before live use, check the host artifact
+and run a synthetic crash and reconnect test on the intended OS. For rollback,
+drain supervised work and verify no supervised leases remain before restoring
+the old launcher or server. Older server schemas cannot read supervised leases
+or the new event kind. Preserve the current registry and use a compatible
+forward fix if those records exist.
 
 Registry: at most 32 executors, 128 leases, 256 events retained for 14 days.
 Metadata serialization is bounded independently of request history. No additional
