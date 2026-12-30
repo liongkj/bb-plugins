@@ -1,0 +1,64 @@
+{
+  "name": "bb-plugin-poteto-noodle",
+  "version": "0.5.1",
+  "description": "A scheduler agent turns a backlog into orders. Each stage runs in its own thread and ends in a reviewed pull request.",
+  "license": "MIT",
+  "author": "liongkj",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liongkj/bb-plugins.git",
+    "directory": "plugins/poteto-noodle"
+  },
+  "homepage": "https://github.com/liongkj/bb-plugins/tree/main/plugins/poteto-noodle#readme",
+  "bugs": {
+    "url": "https://github.com/liongkj/bb-plugins/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "orchestration",
+    "scheduler",
+    "agents"
+  ],
+  "type": "module",
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.330"
+  },
+  "bb": {
+    "name": "Poteto Noodle",
+    "description": "A scheduler agent turns a backlog into orders. Each stage runs in its own thread and ends in a reviewed pull request.",
+    "branding": {
+      "icon": "Workflow"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p . --noEmit",
+    "check": "tsc -p . --noEmit && vitest run",
+    "build": "bb plugin build"
+  },
+  "dependencies": {
+    "@get-bb/plugin": "^1.0.0-rc.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.12.1",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "@testing-library/react": "^16.3.2",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^29.1.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "vitest": "^5.1.2"
+  },
+  "exports": {
+    "./contract": "./contract.ts"
+  }
+}

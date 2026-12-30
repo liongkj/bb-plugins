@@ -3,13 +3,41 @@
   "schemaVersion": 1,
   "name": "liongkj-bb-plugins",
   "plugins": [
-    { "name": "account-pool-custom", "source": "./plugins/account-pool-custom" },
-    { "name": "auto-settle", "source": "./plugins/auto-settle" },
-    { "name": "close-terminal-button", "source": "./plugins/close-terminal-button" },
-    { "name": "cloudflare-think", "source": "./plugins/cloudflare-think" },
-    { "name": "machine-balance", "source": "./plugins/machine-balance" },
-    { "name": "thread-usage", "source": "./plugins/thread-usage" },
-    { "name": "thread-handoffs", "source": "./plugins/thread-handoffs" },
-    { "name": "worktree-cleanup", "source": "./plugins/worktree-cleanup" }
+    {
+      "name": "account-pool-custom",
+      "source": "./plugins/account-pool-custom"
+    },
+    {
+      "name": "auto-settle",
+      "source": "./plugins/auto-settle"
+    },
+    {
+      "name": "close-terminal-button",
+      "source": "./plugins/close-terminal-button"
+    },
+    {
+      "name": "cloudflare-think",
+      "source": "./plugins/cloudflare-think"
+    },
+    {
+      "name": "machine-balance",
+      "source": "./plugins/machine-balance"
+    },
+    {
+      "name": "poteto-noodle",
+      "source": "./plugins/poteto-noodle"
+    },
+    {
+      "name": "thread-handoffs",
+      "source": "./plugins/thread-handoffs"
+    },
+    {
+      "name": "thread-usage",
+      "source": "./plugins/thread-usage"
+    },
+    {
+      "name": "worktree-cleanup",
+      "source": "./plugins/worktree-cleanup"
+    }
   ]
 }
