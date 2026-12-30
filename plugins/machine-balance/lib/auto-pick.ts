@@ -16,7 +16,7 @@ export type DraftEnvironment =
   | { type: "reuse" }
   | { type: "project-default" }
   | { type: "host"; hostId?: string; workspace: { type: string; path?: string | null } }
-  | { type: "provider"; machine?: { type: "existing"; hostId: string } | { type: "new" } };
+  | { type: "provider"; environmentProviderId?: string; machine?: { type: "existing"; hostId: string } | { type: "new" } };
 
 export function parseAutoPick(raw: string | null): AutoPick | null {
   try {
@@ -52,6 +52,19 @@ export function onMachine<E extends DraftEnvironment>(environment: E, hostId: st
     return { ...environment, machine: { type: "existing", hostId } };
   }
   return null;
+}
+
+/** Only built-in project checkout/worktree selections need a missing source.
+ * Never provision for a personal folder, custom provider, reuse, a new machine,
+ * or an explicit unmanaged path. */
+export function canPrepareCheckout(environment: DraftEnvironment | undefined): boolean {
+  if (environment === undefined) return true;
+  if (environment.type === "provider") {
+    return environment.machine?.type === "existing" &&
+      (environment.environmentProviderId === "project-checkout" || environment.environmentProviderId === "git-worktree");
+  }
+  return environment.type === "host" && environment.hostId !== undefined &&
+    environment.workspace.type === "managed-worktree";
 }
 
 /** bb's project checkout on one machine. */

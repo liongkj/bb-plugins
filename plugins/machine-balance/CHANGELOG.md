@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1]
+
+### Added
+
+- Optional automatic Git checkout preparation for the best eligible machine, disabled by default.
+- Explicit `--prepare` for actual CLI placements; status and normal lookups remain read-only.
+- Coalescing concurrent checkout requests, resource rechecks and fallback after clone failure.
+
 ## [0.2.0]
 
 First release of the fork in liongkj/bb-plugins.

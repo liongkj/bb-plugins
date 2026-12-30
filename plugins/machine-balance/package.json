@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-machine-balance",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Starts new threads on the least-loaded machine with room to spare, and notifies you when a machine stays overloaded.",
   "license": "MIT",
   "author": "Jonathan M.",
@@ -47,16 +47,17 @@
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
+    "@radix-ui/react-select": "^2.4.1",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.0.0",
-    "hono": "^4.11.9",
-    "typescript": "^5.7.0",
-    "@radix-ui/react-select": "^2.4.1",
     "clsx": "^2.1.1",
+    "cron-parser": "5.10.1",
+    "hono": "^4.11.9",
     "sonner": "^1.7.4",
-    "tailwind-merge": "^3.7.0"
+    "tailwind-merge": "^3.7.0",
+    "typescript": "^5.7.0"
   }
 }

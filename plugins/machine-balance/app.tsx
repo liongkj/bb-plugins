@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { definePluginApp, useComposers, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import {
   HAND_PICK,
+  canPrepareCheckout,
   environmentChanged,
   isHandPicked,
   machineOf,
@@ -125,9 +126,11 @@ function AutoBalanceComposer({
       checkingFrom.current = before;
       const ownGeneration = generation.current;
       const stale = () => generation.current !== ownGeneration;
-      void rpc
-        .call("evaluate", { projectId })
-        .then(async (result) => {
+      const evaluation = canPrepareCheckout(initial)
+        ? rpc.call("preparePlacement", { projectId })
+        : rpc.call("evaluate", { projectId }).then((result) => ({ result, sync: null }));
+      void evaluation
+        .then(async ({ result, sync }) => {
           const now = latest.current;
           if (stale() || now === undefined) return;
           // The composer is between projects, or bb selected an environment
@@ -149,6 +152,8 @@ function AutoBalanceComposer({
           // A picker is open mid-choice (Reuse before a worktree is chosen):
           // leave it, and check again next time the draft opens.
           if (environment === undefined && initial !== undefined) return;
+          if (sync?.status === "synced") toast(`Project checkout prepared on ${sync.name}`);
+          if (sync?.status === "failed") toast(`Could not prepare checkout on ${sync.name}; using existing machines`);
           const next = placement(initial, result.chosenHostId);
           if (next.kind === "leave") {
             // Remember where the draft stays, so a later change reads as a hand pick.
@@ -374,7 +379,7 @@ function BalanceSettings() {
           : chosen === undefined
             ? "No machine qualifies right now; choose a machine yourself."
             : `A new thread would start on ${chosen.name}.`}{" "}
-        In a project, machines without a source for it are skipped.
+        Missing project checkouts are skipped by default; enable automatic preparation in this plugin’s settings.
       </p>
       {error === null ? null : (
         <p role="alert" className="text-sm text-destructive">

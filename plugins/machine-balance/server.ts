@@ -44,6 +44,7 @@ import {
   type CleanupRun,
 } from "./lib/boxes.ts";
 import { OFFLOAD_INSTRUCTIONS } from "./lib/instructions.ts";
+import { canCloneRemote, SYNC_FAILURE_COOLDOWN_MS } from "./lib/project-sync.ts";
 import { alertStatesSchema, nextAlert, observe, type AlertStates } from "./lib/alerts.ts";
 
 const preferenceSchema = z.enum(PREFERENCES);
@@ -63,6 +64,12 @@ const rankResultSchema = z.object({
   ),
 });
 
+const syncResultSchema = z.object({
+  result: rankResultSchema,
+  sync: z.object({ hostId: z.string(), name: z.string(), status: z.enum(["synced", "failed"]) }).nullable(),
+});
+type PreparedPlacement = z.infer<typeof syncResultSchema>;
+
 const cleanupScheduleSchema = z.enum(CLEANUP_SCHEDULES);
 const boxStateSchema = z.object({
   scan: boxScanSchema.nullable(),
@@ -77,6 +84,10 @@ export const rpcContract = defineRpcContract({
   evaluate: {
     input: z.object({ projectId: z.string().min(1).nullable() }).strict(),
     output: rankResultSchema,
+  },
+  preparePlacement: {
+    input: z.object({ projectId: z.string().min(1) }).strict(),
+    output: syncResultSchema,
   },
   setPreference: {
     input: z.object({ hostId: z.string().min(1), preference: preferenceSchema }).strict(),
@@ -152,6 +163,12 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: minutes,
       default: 60,
     },
+    autoSyncMissingProject: {
+      type: "boolean",
+      label: "Automatically prepare missing project checkouts",
+      description: "Opt in to clone the selected project's Git remote once on the best eligible machine using its existing Git access. No uncommitted files, credentials, or local folders are copied.",
+      default: false,
+    },
     agentOffload: {
       type: "boolean",
       label: "Tell agents to run heavy work in a child thread on the machine with the most room",
@@ -200,16 +217,19 @@ export default async function plugin(bb: BbPluginApi) {
     return write;
   }
 
-  /** Host ids holding a source of a standard project; null when every host qualifies. */
-  async function projectHostIds(
-    projectId: string | null,
-    signal?: AbortSignal,
-  ): Promise<Set<string> | null> {
-    if (projectId === null) return null;
+  /** Source topology and the canonical Git remote; personal projects require no checkout. */
+  async function projectAvailability(projectId: string | null, signal?: AbortSignal) {
+    if (projectId === null) return { sourceHostIds: null, remote: null };
     const project = await bb.sdk.projects.get({ projectId, signal });
-    if (project.kind !== "standard") return null;
-    return new Set(project.sources.map((source) => source.hostId));
+    if (project.kind !== "standard") return { sourceHostIds: null, remote: null };
+    return { sourceHostIds: new Set(project.sources.map((source) => source.hostId)), remote: project.gitRemoteUrl };
   }
+
+  // Status and settings probes remain read-only. Only a deliberate placement
+  // request may prepare a checkout, and concurrent requests share one promise.
+  const preparing = new Map<string, Promise<PreparedPlacement>>();
+  const failedUntil = new Map<string, number>();
+  const failureKey = (projectId: string, hostId: string) => JSON.stringify([projectId, hostId]);
 
   async function probe(
     hostId: string,
@@ -245,10 +265,10 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function evaluate(projectId: string | null, signal?: AbortSignal): Promise<RankResult> {
-    const [hosts, sourceHostIds, preferences, limitsFor] = await Promise.all([
+  async function evaluate(projectId: string | null, signal?: AbortSignal, includeMissing = false): Promise<RankResult> {
+    const [hosts, availability, preferences, limitsFor] = await Promise.all([
       bb.sdk.hosts.list({ type: "persistent", signal }),
-      projectHostIds(projectId, signal),
+      projectAvailability(projectId, signal),
       readPreferences(),
       readLimits(signal),
     ]);
@@ -259,19 +279,91 @@ export default async function plugin(bb: BbPluginApi) {
           name: entry.name,
           preference: preferences[entry.id] ?? DEFAULT_PREFERENCE,
         };
-        if (sourceHostIds !== null && !sourceHostIds.has(entry.id)) {
+        const missing = availability.sourceHostIds !== null && !availability.sourceHostIds.has(entry.id);
+        if (missing &&
+          (!includeMissing || projectId === null || !canCloneRemote(availability.remote) ||
+            (failedUntil.get(failureKey(projectId, entry.id)) ?? 0) > Date.now())) {
           return { ...machine, kind: "unavailable", reason: "no-project-source" };
         }
         if (entry.status !== "connected") {
           return { ...machine, kind: "unavailable", reason: "offline" };
         }
         const sample = await probe(entry.id, signal);
-        return sample === null
+        // Never start a missing checkout when the destination disk cannot be
+        // measured. Existing sources retain their historical eligibility rule.
+        return sample === null || (missing && sample.resources.freeDiskBytes === null)
           ? { ...machine, kind: "unavailable", reason: "probe-failed" }
           : { ...machine, kind: "probed", ...sample, limits: limitsFor(entry.id) };
       }),
     );
     return rank(candidates, Date.now());
+  }
+
+  type ChooseHost = (ranking: RankResult) => string | null;
+  const bestHost: ChooseHost = (ranking) => ranking.chosenHostId;
+
+  async function prepareProject(
+    projectId: string,
+    chooseHost: ChooseHost = bestHost,
+    signal?: AbortSignal,
+  ): Promise<PreparedPlacement> {
+    const running = preparing.get(projectId);
+    if (running !== undefined) return running;
+    for (const [key, until] of failedUntil) {
+      if (until <= Date.now()) failedUntil.delete(key);
+    }
+    const operation = (async (): Promise<PreparedPlacement> => {
+      const existing = async () => ({ result: await evaluate(projectId, signal), sync: null });
+      if (!(await settings.get()).autoSyncMissingProject) return existing();
+      const initial = await projectAvailability(projectId, signal);
+      if (initial.sourceHostIds === null || !canCloneRemote(initial.remote)) return existing();
+
+      const ranking = await evaluate(projectId, signal, true);
+      const chosen = chooseHost(ranking);
+      if (chosen === null || initial.sourceHostIds.has(chosen)) return existing();
+      const machine = ranking.evaluations.find((entry) => entry.hostId === chosen);
+      if (machine?.kind !== "eligible") return existing();
+      if (signal?.aborted) throw signal.reason;
+      // Re-read project and the setting immediately before the write, and use
+      // the canonical clone operation (no custom path, URL or credentials).
+      const current = await projectAvailability(projectId, signal);
+      if (!(await settings.get()).autoSyncMissingProject || current.remote !== initial.remote ||
+          current.sourceHostIds === null || current.sourceHostIds.has(chosen)) return existing();
+      // Recheck host policy and resource admission after the async reads.
+      const rechecked = await evaluate(projectId, signal, true);
+      if (chooseHost(rechecked) !== chosen ||
+          !rechecked.evaluations.some((entry) => entry.hostId === chosen && entry.kind === "eligible")) return existing();
+      const atWrite = await projectAvailability(projectId, signal);
+      if (!(await settings.get()).autoSyncMissingProject || atWrite.remote !== initial.remote ||
+          atWrite.sourceHostIds === null || atWrite.sourceHostIds.has(chosen)) return existing();
+      if (signal?.aborted) throw signal.reason;
+      let status: "synced" | "failed" = "failed";
+      try {
+        await bb.sdk.projects.sources.add({ projectId, hostId: chosen, type: "clone" });
+        const verified = await projectAvailability(projectId);
+        if (verified.sourceHostIds?.has(chosen)) status = "synced";
+      } catch {
+        // Errors can contain Git credentials or remote URLs. Do not log them.
+        // A concurrent manual source add may have succeeded while clone raced.
+        const verified = await projectAvailability(projectId).catch(() => null);
+        if (verified?.sourceHostIds?.has(chosen)) status = "synced";
+      }
+      if (status === "failed") {
+        failedUntil.set(failureKey(projectId, chosen), Date.now() + SYNC_FAILURE_COOLDOWN_MS);
+        bb.log.warn(`could not prepare project ${projectId} on ${chosen}; keeping existing checkouts`);
+      } else {
+        failedUntil.delete(failureKey(projectId, chosen));
+      }
+      // Re-score existing sources only. A machine may have become overloaded,
+      // gone offline or been set to manual-only during the managed clone.
+      return { result: await evaluate(projectId), sync: { hostId: chosen, name: machine.name, status } };
+    })();
+    preparing.set(projectId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (preparing.get(projectId) === operation) preparing.delete(projectId);
+    }
   }
 
   async function persistentHost(hostId: string) {
@@ -281,6 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     evaluate: ({ projectId }, { experimental_signal }) => evaluate(projectId, experimental_signal),
+    preparePlacement: ({ projectId }, { experimental_signal }) => prepareProject(projectId, bestHost, experimental_signal),
     async setPreference({ hostId, preference }) {
       if ((await persistentHost(hostId)) === null) {
         throw new experimental_PluginRpcRefusal({
@@ -646,6 +739,7 @@ export default async function plugin(bb: BbPluginApi) {
       "Rank only machines with a source for this project (proj_…). Omitted: every machine.",
   } as const;
   const jsonOption = { type: "boolean", description: "Emit machine-readable JSON" } as const;
+  const prepareOption = { type: "boolean", description: "Prepare a missing checkout if auto-sync is enabled (one managed clone at most)" } as const;
 
   bb.cli.register(
     defineCli({
@@ -667,9 +761,11 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         pick: cliCommand({
           summary: "Print the id of the machine a new thread should start on",
-          options: { project: projectOption, json: jsonOption },
+          options: { project: projectOption, json: jsonOption, prepare: prepareOption },
           async run({ options }, ctx) {
-            const result = await evaluateForCli(options.project, ctx.signal);
+            const result = options.prepare && options.project
+              ? (await prepareProject(options.project, bestHost, ctx.signal)).result
+              : await evaluateForCli(options.project, ctx.signal);
             if (result.chosenHostId === null) {
               throw new PluginCliError(noMachineMessage(result), {
                 code: "no_machine",
@@ -686,13 +782,15 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         plan: cliCommand({
           summary: "Show where to run a project's next build, and what its last builds there did",
-          options: { project: { ...projectOption, required: true }, json: jsonOption },
+          options: { project: { ...projectOption, required: true }, json: jsonOption, prepare: prepareOption },
           async run({ options }, ctx) {
-            const [result, boxes, builds] = await Promise.all([
-              evaluateForCli(options.project, ctx.signal),
+            const [boxes, builds] = await Promise.all([
               buildBoxes(options.project, ctx.signal),
               readBuilds(),
             ]);
+            const result = options.prepare
+              ? (await prepareProject(options.project, (ranking) => planBuild(ranking.evaluations, boxes).hostId, ctx.signal)).result
+              : await evaluateForCli(options.project, ctx.signal);
             const { hostId, box } = planBuild(result.evaluations, boxes);
             if (hostId === null) {
               throw new PluginCliError(noMachineMessage(result), {

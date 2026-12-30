@@ -1,0 +1,25 @@
+name: Machine Balance checks
+on:
+  pull_request:
+    paths:
+      - "plugins/machine-balance/**"
+      - ".github/workflows/machine-balance-checks.yml"
+      - "pnpm-lock.yaml"
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: plugins/machine-balance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: plugins/machine-balance/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check
