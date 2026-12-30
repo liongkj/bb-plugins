@@ -23,7 +23,7 @@ install. Run quick or single-file checks here.
      'first(.[] | select(any(.sources[]; .path == $p)) | .id) // empty')
    here=$(bb status --json | jq -r .thread.environment.hostId)
    echo "project=$project here=$here"
-   bb balance plan --project "$project" --json
+   bb balance plan --project "$project" --prepare --json
    ```
 
    `hostId` is the machine. `box` is its build box: a worktree kept between
@@ -100,15 +100,15 @@ started that way, limit its memory, or clean it up.
 
 ## Spawning any child thread
 
-Put the new thread on the least-busy machine that has this project:
+Put the new thread on the least-busy eligible machine. If the user enabled automatic checkout preparation, `--prepare` may use BB’s managed clone to create a source on the best missing machine:
 
 ```sh
-machine=$(bb balance pick --project "$BB_PROJECT_ID") || machine=""
+machine=$(bb balance pick --project "$BB_PROJECT_ID" --prepare) || machine=""
 bb thread spawn --parent-self --project "$BB_PROJECT_ID" \
   ${machine:+--machine="$machine"} --prompt-file - ...
 ```
 
-`bb balance pick` prints one host id. It exits non-zero with the reason when
+`bb balance pick` prints one host id. Without `--prepare` it is a read-only lookup. With `--prepare` it may prepare one missing checkout only if the user enabled auto-sync. It exits non-zero with the reason when
 no machine qualifies; the snippet then spawns without `--machine`, which runs
 the thread on the local machine.
 
@@ -117,14 +117,14 @@ the thread on the local machine.
 - `bb balance status [--project <id>] [--json]`: one row per machine with
   preference, cores, CPU used, free memory, and score or skip reason. `*`
   marks the chosen machine.
-- `bb balance plan --project <id> [--json]`: where to run the next build, its
+- `bb balance plan --project <id> [--prepare] [--json]`: where to run the next build, its
   build box, and the last builds there.
 - `bb balance record ...`: remember a build, from the thread that ran it.
 - `bb balance boxes [--rescan] [--json]`: each build box's size, largest
   artifacts and last use, and the disk left on its machine.
 - `bb balance clean [--unused-days <n>] [--yes]`: remove unused build boxes.
   Without `--yes` it only shows which. Use `--yes` only when the user asks.
-- `bb balance pick [--project <id>] [--json]`: the chosen host id only.
+- `bb balance pick [--project <id>] [--prepare] [--json]`: the chosen host id only.
 - `bb balance prefer <machine-id-or-name> <prefer|normal|less-often|manual-only>`:
   how often a machine receives new threads. `manual-only` excludes it.
 

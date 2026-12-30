@@ -8,6 +8,7 @@ This is a fork of [Jonathan M.'s Machine Balance](https://github.com/Jonathanm10
 
 - **New threads pick their machine.** The composer opens on BB's usual machine, then moves to the best one for the project. A machine you pick by hand stays picked until you send the thread, and a draft that points at a folder on one machine stays on that machine.
 - **A Machines settings section.** It shows each machine's live load, its score, the machine chosen right now, and a preference: Prefer, Normal, Less often, or Manual only.
+- **Optional automatic checkout preparation.** Turn on `Automatically prepare missing project checkouts` to consider machines without an existing project source. Only the best eligible destination gets a managed Git clone.
 - **A `bb balance` command.** Agents use it to spawn child threads on the least-busy machine.
 
 When no machine qualifies, the composer stays on BB's usual machine and a notice names the reasons.
@@ -36,9 +37,9 @@ score = preference weight × cores × (1 − CPU used) × free memory fraction
 | Less often | 25 |
 | Manual only | 0 |
 
-Each machine samples its own CPU (two readings 200 ms apart) and available memory (`vm_stat` on macOS, `/proc/meminfo` on Linux), and caches the sample for five seconds. A machine is skipped when it is offline, has no source for the project, is set to Manual only, does not answer within three seconds, has a sample older than 15 seconds, has CPU at 95% or more, or has 5% or less memory free.
+Each machine samples its own CPU (two readings 200 ms apart) and available memory (`vm_stat` on macOS, `/proc/meminfo` on Linux), and caches the sample for five seconds. A machine is skipped when it is offline, has no source for the project (unless automatic checkout preparation is enabled for placement), is set to Manual only, does not answer within three seconds, has a sample older than 15 seconds, has CPU at 95% or more, or has 5% or less memory free.
 
-Preferences are stored in the plugin's storage on the BB server. The only thing the plugin sends out is a notification, which carries the machine's name and its load; turn `alerts` off to stop that.
+Preferences are stored in the plugin's storage on the BB server. Notifications carry the machine's name and its load; turn `alerts` off to stop them. Optional checkout preparation uses BB's Git clone only when explicitly enabled.
 
 ## Limits and notifications
 
@@ -55,6 +56,7 @@ Once a minute the plugin checks every connected machine, whatever its preference
 | `alertAfterMinutes` | 3 |
 | `alertCooldownMinutes` | 60 |
 | `agentOffload` | `true` |
+| `autoSyncMissingProject` | `false` |
 | `buildBoxCleanup` (`off`, `daily`, `weekly`, `monthly`) | `off` |
 | `buildBoxUnusedDays` | 14 |
 
@@ -64,7 +66,15 @@ Change them in **Settings > Plugins > Machine Balance** or with `bb plugin confi
 
 While `agentOffload` is on (the default), every agent is told to run full builds, full test suites and large installs in a child thread on the machine with the most room, and not over `ssh`. The bundled `machine-balance` skill has the steps. Agents may start those child threads without asking. An agent picks this up when its session starts, so a session that is already running keeps its old instructions.
 
-This is guidance to the agent, not a block. The project needs a copy on the other machine (`bb project source add`), and the branch must be pushed.
+This is guidance to the agent, not a block. The project needs a copy on the other machine (`bb project source add` or optional automatic checkout preparation), and the branch must be pushed.
+
+### Automatically prepare missing project checkouts
+
+The option is **off by default**. Enable it in Machine Balance's plugin settings, or run `bb plugin config machine-balance set autoSyncMissingProject true`. It permits cloning a selected standard Git project to the highest-scoring eligible enrolled machine with its existing Git access. Its normal machine preferences, memory and disk limits still apply. A missing checkout with unknown free disk, an offline or Manual only machine, a personal project, or an unsupported/credential-bearing Git remote cannot be auto-cloned.
+
+For a new-thread composer using Project checkout or a managed worktree, the plugin asks BB itself to add the missing project source via its managed clone operation. It does not rsync the source machine, copy local files or unpushed branches, copy credentials, replace existing checkouts, or change the default source. This is equivalent to preparing a new project source from the project's configured Git remote; existing branch selection still applies. A manual machine selection or explicit folder/workspace is not changed. If several drafts request preparation at once, the operation is shared; a failed clone falls back to existing machines and briefly cools down the failed machine. If resources change while cloning, the project is placed only on a machine that still qualifies after the clone.
+
+Read-only settings checks, `bb balance status`, and plain `pick`/`plan` never clone. For an actual new thread or offloaded build use `bb balance pick --project <id> --prepare` or `bb balance plan --project <id> --prepare`; they prepare at most one checkout and only while the option is on. A slow clone may finish after the draft is closed, but will never be used to move a different or manually selected draft.
 
 ### Build boxes
 
@@ -92,7 +102,7 @@ It checks load when a thread starts, so it does not stop or move threads that al
 
 ```sh
 bb balance status [--project <id>] [--json]
-bb balance pick [--project <id>] [--json]
+bb balance pick [--project <id>] [--prepare] [--json]
 bb balance prefer <machine-id-or-name> <prefer|normal|less-often|manual-only>
 bb balance boxes [--rescan] [--json]
 bb balance clean [--unused-days <n>] [--yes] [--json]
@@ -103,7 +113,7 @@ bb balance clean [--unused-days <n>] [--yes] [--json]
 To spawn a child thread on the least-busy machine:
 
 ```sh
-machine=$(bb balance pick --project "$BB_PROJECT_ID") || machine=""
+machine=$(bb balance pick --project "$BB_PROJECT_ID" --prepare) || machine=""
 bb thread spawn --parent-self --project "$BB_PROJECT_ID" \
   ${machine:+--machine="$machine"} --prompt-file -
 ```
